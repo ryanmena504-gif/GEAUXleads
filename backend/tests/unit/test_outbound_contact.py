@@ -15,6 +15,7 @@ from twilio.request_validator import RequestValidator
 
 from services import outbound_call_service as calls
 from services import outbound_contact as contact
+from services.missed_call_service import DEFAULT_VOICE
 from services import outbound_sms_service as texts
 
 CHICAGO = ZoneInfo("America/Chicago")
@@ -263,7 +264,7 @@ def test_message_uses_the_greeting_voice_and_leaves_voicemail_for_a_machine(env,
     human = calls.message_twiml(lead(), "human")
     say = ElementTree.fromstring(human).find("Gather/Say")
     assert say is not None
-    assert say.get("voice") == "Polly.Joanna-Generative"
+    assert say.get("voice") == DEFAULT_VOICE
     assert say.get("language") == "en-US"
     assert "Press 1" in (say.text or "")
     assert "Ryan's assistant" in (say.text or "")
