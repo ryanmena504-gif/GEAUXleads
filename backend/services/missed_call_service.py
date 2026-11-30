@@ -18,9 +18,11 @@ Flow (one call = at most one SMS, at most one paid research call):
 5. One SMS to Ryan's cell through the Twilio REST API. Never retried; a
    failure is logged and the call is dropped.
 
-This module never texts anyone except MISSED_CALL_NOTIFY_NUMBER (Ryan),
-never writes to Airtable, and never creates a lead row. Make still creates
-rows; the app still fills contacts.
+handle_missed_call still texts only MISSED_CALL_NOTIFY_NUMBER (Ryan).
+The phone secretary (services/phone_secretary_service.py) is what talks
+to the caller, writes the inbound lead, and sends the caller's
+confirmation text. Make still creates permit rows; this path creates
+only the inbound-call lead, using fields that already exist.
 
 Settings (Render > API service > Environment):
     TWILIO_ACCOUNT_SID          shared with Twilio Lookup
@@ -29,9 +31,9 @@ Settings (Render > API service > Environment):
     MISSED_CALL_NOTIFY_NUMBER   Ryan's cell, +1504XXXXXXX
     MISSED_CALL_RESEARCH_DAILY_CAP   Perplexity lookups a day for unknown
                                 callers (default 5, 0 turns research off)
-    MISSED_CALL_TWIML_MODE      "say" (default: short message, then hang up)
+    MISSED_CALL_TWIML_MODE      "say" (default: short question, then listen)
                                 or "reject" (busy signal, Twilio bills $0)
-    MISSED_CALL_GREETING        words for "say" mode (first 400 characters)
+    MISSED_CALL_GREETING        words for the opening <Say> (first 400 characters)
     MISSED_CALL_VOICE           <Say> voice. Default Polly.Joanna-Generative
                                 (Amazon Polly Generative, language en-US):
                                 a warm conversational US English voice.
@@ -53,6 +55,7 @@ import threading
 import unicodedata
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
@@ -64,10 +67,17 @@ WEBHOOK_PATH = "/api/twilio/voice/missed-call"
 NEW_ORLEANS = ZoneInfo("America/Chicago")
 DEFAULT_APP_URL = "https://geauxleads-1.onrender.com"
 DEFAULT_GREETING = (
-    "Hey there, thanks for calling The Shirtless Handyman! This is Ryan's assistant. "
-    "Ryan's probably up to his elbows in a shower right now, so he couldn't grab the phone. "
-    "I've got your number, and he'll call you back real soon. Talk to you in a bit!"
+    "Hey, this is Ryan's assistant with The Shirtless Handyman. "
+    "He's on a job right now. What can I help you with?"
 )
+# Paths Twilio calls after the opening. The number's VoiceUrl stays the
+# missed-call route. These are the action URLs we put in the TwiML.
+SECRETARY_PATHS = {
+    "turn": "/api/twilio/voice/missed-call/turn",
+    "recording": "/api/twilio/voice/missed-call/recording",
+    "transcription": "/api/twilio/voice/missed-call/transcription",
+    "status": "/api/twilio/voice/missed-call/status",
+}
 # Twilio <Say> voice is "{Provider}.{Voice}". Joanna-Generative is the
 # en-US Amazon Polly Generative voice Twilio documents for <Say>
 # (https://www.twilio.com/docs/voice/twiml/say/text-speech).
@@ -178,6 +188,46 @@ def credentials_check() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- signature
+def public_origin() -> str:
+    """Scheme and host Twilio used, without a path.
+
+    PUBLIC_BACKEND_URL wins. Otherwise the origin of MISSED_CALL_WEBHOOK_URL
+    is used, so a Gather action is the same host the signature check uses.
+    """
+    configured = _env("PUBLIC_BACKEND_URL").rstrip("/")
+    if configured.startswith("http://") or configured.startswith("https://"):
+        return configured
+    webhook = _env("MISSED_CALL_WEBHOOK_URL")
+    if not webhook:
+        return ""
+    parts = urlsplit(webhook)
+    if parts.scheme in ("http", "https") and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}"
+    return ""
+
+
+def secretary_url(kind: str) -> str:
+    """Absolute URL for a secretary webhook, or the path when no host is set."""
+    path = SECRETARY_PATHS[kind]
+    origin = public_origin()
+    return f"{origin}{path}" if origin else path
+
+
+def public_webhook_url(path: str, query: str, request_url: str, headers: Any) -> str:
+    """URL to check a Twilio signature against for routes other than the opening.
+
+    The opening route keeps MISSED_CALL_WEBHOOK_URL verbatim. Gather, Record,
+    and status callbacks are signed against the URL we put in the TwiML.
+    """
+    origin = public_origin()
+    if origin:
+        url = origin + path
+        if query:
+            url += "?" + query
+        return url
+    return webhook_url(request_url, headers)
+
+
 def webhook_url(request_url: str, headers: Any) -> str:
     """The URL Twilio signed.
 
@@ -217,17 +267,19 @@ def say_language() -> str:
     return _say_setting("MISSED_CALL_VOICE_LANGUAGE", DEFAULT_VOICE_LANGUAGE, _SAY_LANGUAGE_RE)
 
 
+def opening_greeting() -> str:
+    """Words for the first <Say>. Capped so a custom env value stays short."""
+    return _env("MISSED_CALL_GREETING", DEFAULT_GREETING)[:400]
+
+
 def twiml_response() -> str:
     if twiml_mode() == "reject":
         # Twilio does not answer or bill a call whose first verb is Reject.
         return '<?xml version="1.0" encoding="UTF-8"?><Response><Reject reason="busy"/></Response>'
-    greeting = escape(_env("MISSED_CALL_GREETING", DEFAULT_GREETING)[:400])
-    voice = escape(say_voice(), _XML_ATTR)
-    language = escape(say_language(), _XML_ATTR)
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?><Response>'
-        f'<Say language="{language}" voice="{voice}">{greeting}</Say><Hangup/></Response>'
-    )
+    # Imported here so this module can load without the secretary loaded,
+    # and the secretary can import the helpers above.
+    from services.phone_secretary_service import opening_twiml
+    return opening_twiml()
 
 
 # ---------------------------------------------------------------- matching
@@ -361,6 +413,11 @@ def _clip(text: str, limit: int = SMS_MAX_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
+def plain_text(text: str, limit: int = 450) -> str:
+    """ASCII SMS body, clipped. Shared with the secretary and inbound texts."""
+    return _clip(text, limit)
+
+
 def build_sms(
     *,
     caller: str,
@@ -372,6 +429,7 @@ def build_sms(
     research_name: Optional[str] = None,
     research_note: str = "",
     app_url: str = "",
+    detail: str = "",
 ) -> str:
     stamp = when.astimezone(NEW_ORLEANS).strftime("%-I:%M %p")
     shown = format_phone(digits) if digits else (caller or "a hidden number")
@@ -398,9 +456,14 @@ def build_sms(
             lines.append(f"Web: {research_name}")
         elif research_note:
             lines.append(research_note)
+    if detail:
+        lines.append(detail)
     if digits and app_url:
         lines.append(f"{app_url.rstrip('/')}/lookup?phone=%2B1{digits}")
-    return _clip("\n".join(lines))
+    # A transcript needs a third segment. The plain missed-call text stays
+    # inside two so the existing alerts do not get more expensive.
+    limit = 450 if detail else SMS_MAX_CHARS
+    return _clip("\n".join(lines), limit)
 
 
 # ---------------------------------------------------------------- send
@@ -443,6 +506,7 @@ async def handle_missed_call(
     send: Optional[SendFn] = None,
     now: Optional[datetime] = None,
     budget: Optional[ResearchBudget] = None,
+    detail: str = "",
 ) -> Dict[str, Any]:
     """Match, maybe research once, text Ryan once. Returns what happened."""
     budget = budget or _budget
@@ -508,6 +572,7 @@ async def handle_missed_call(
         research_name=research_name,
         research_note=research_note,
         app_url=_env("MISSED_CALL_APP_URL", DEFAULT_APP_URL),
+        detail=detail,
     )
     result["sms_sid"] = send(body)
     result["outcome"] = "matched" if matches else "unknown caller"

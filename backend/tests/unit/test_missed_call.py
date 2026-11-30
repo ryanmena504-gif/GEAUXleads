@@ -76,18 +76,34 @@ def test_parse_caller_line():
     assert mcs.parse_caller("no marker") is None
 
 
-def test_twiml_say_by_default_and_reject_when_asked(env, monkeypatch):
+def _opening_say(xml: str):
+    root = ElementTree.fromstring(xml)
+    gather = root.find("Gather")
+    say = root.find("Gather/Say")
+    assert gather is not None and say is not None
+    return root, gather, say
+
+
+def test_twiml_listens_at_once_and_reject_still_hangs_up_busy(env, monkeypatch):
     assert mcs.DEFAULT_GREETING == (
-        "Hey there, thanks for calling The Shirtless Handyman! This is Ryan's assistant. "
-        "Ryan's probably up to his elbows in a shower right now, so he couldn't grab the phone. "
-        "I've got your number, and he'll call you back real soon. Talk to you in a bit!"
+        "Hey, this is Ryan's assistant with The Shirtless Handyman. "
+        "He's on a job right now. What can I help you with?"
     )
+    assert "couldn't grab the phone" not in mcs.DEFAULT_GREETING
     assert len(mcs.DEFAULT_GREETING) <= 400
-    say = ElementTree.fromstring(mcs.twiml_response()).find("Say")
-    assert say is not None and say.get("voice") == "Polly.Joanna-Generative"
+    root, gather, say = _opening_say(mcs.twiml_response())
+    assert list(root)[0].tag == "Gather"
+    assert gather.get("input") == "speech"
+    assert gather.get("speechTimeout") == "auto"
+    assert gather.get("bargeIn") == "true"
+    assert gather.get("actionOnEmptyResult") == "true"
+    assert gather.get("action", "").endswith("/api/twilio/voice/missed-call/turn")
+    assert say.get("voice") == "Polly.Joanna-Generative"
     assert say.get("language") == "en-US"
     assert say.text == mcs.DEFAULT_GREETING
-    assert "<Hangup/>" in mcs.twiml_response()
+    assert root.find("Gather/Hangup") is None
+    assert root.find("Record") is not None
+    assert root.find("Record").get("playBeep") == "true"
 
     monkeypatch.setenv("MISSED_CALL_TWIML_MODE", "reject")
     monkeypatch.setenv("MISSED_CALL_VOICE", '"><Hangup/>')
@@ -102,36 +118,36 @@ def test_twiml_say_by_default_and_reject_when_asked(env, monkeypatch):
     monkeypatch.setenv("MISSED_CALL_GREETING", "Tom & Jerry <hi>")
     assert "Tom &amp; Jerry &lt;hi&gt;" in mcs.twiml_response()
     monkeypatch.setenv("MISSED_CALL_GREETING", ("B" * 401) + "<tag>")
-    capped = ElementTree.fromstring(mcs.twiml_response()).find("Say")
+    capped = ElementTree.fromstring(mcs.twiml_response()).find("Gather/Say")
     assert capped is not None and capped.text == "B" * 400
 
 
 def test_twiml_voice_override_and_invalid_fallback(env, monkeypatch):
     monkeypatch.setenv("MISSED_CALL_VOICE", "Polly.Ruth-Generative")
     monkeypatch.setenv("MISSED_CALL_VOICE_LANGUAGE", "en-GB")
-    say = ElementTree.fromstring(mcs.twiml_response()).find("Say")
+    say = ElementTree.fromstring(mcs.twiml_response()).find("Gather/Say")
     assert say is not None
     assert say.get("voice") == "Polly.Ruth-Generative"
     assert say.get("language") == "en-GB"
 
     monkeypatch.setenv("MISSED_CALL_VOICE", "Google.en-US-Chirp3-HD-Aoede")
     monkeypatch.setenv("MISSED_CALL_VOICE_LANGUAGE", "en-US")
-    say = ElementTree.fromstring(mcs.twiml_response()).find("Say")
+    say = ElementTree.fromstring(mcs.twiml_response()).find("Gather/Say")
     assert say is not None and say.get("voice") == "Google.en-US-Chirp3-HD-Aoede"
 
     monkeypatch.setenv("MISSED_CALL_VOICE", 'Polly.Joanna"><Hangup/><Say voice="x')
     monkeypatch.setenv("MISSED_CALL_VOICE_LANGUAGE", 'en-US"><Say')
     root = ElementTree.fromstring(mcs.twiml_response())
-    say = root.find("Say")
+    say = root.find("Gather/Say")
     assert say is not None
     assert say.get("voice") == mcs.DEFAULT_VOICE
     assert say.get("language") == mcs.DEFAULT_VOICE_LANGUAGE
     assert root.find("Hangup") is not None and root.find("Reject") is None
-    assert len(root.findall("Say")) == 1
+    assert root.find("Gather/Hangup") is None
 
     monkeypatch.setenv("MISSED_CALL_VOICE", "   ")
     monkeypatch.setenv("MISSED_CALL_VOICE_LANGUAGE", "not a language")
-    say = ElementTree.fromstring(mcs.twiml_response()).find("Say")
+    say = ElementTree.fromstring(mcs.twiml_response()).find("Gather/Say")
     assert say is not None
     assert say.get("voice") == "Polly.Joanna-Generative"
     assert say.get("language") == "en-US"
@@ -282,18 +298,45 @@ def test_route_needs_no_password_but_a_valid_twilio_signature(client, monkeypatc
     assert bad.status_code == 403
     assert sent == []
 
+    import services.phone_secretary_service as secretary
+    secretary.reset_state()
+    monkeypatch.setattr(secretary, "arm_status_callback", lambda call_sid: None)
+    caller_texts = []
+    monkeypatch.setattr(
+        secretary, "send_caller_sms", lambda to, body: caller_texts.append((to, body)) or "SMc",
+    )
+
     ok = client.post("/api/twilio/voice/missed-call", data=params,
                      headers={"X-Twilio-Signature": _signed(params)})
     assert ok.status_code == 200
     assert ok.headers["content-type"].startswith("application/xml")
     assert 'voice="Polly.Joanna-Generative"' in ok.text
     assert "Ryan's assistant" in ok.text
-    assert len(sent) == 1 and "(504) 555-7777" in sent[0]
+    assert 'input="speech"' in ok.text and 'bargeIn="true"' in ok.text
+    # Answering does not text anyone. The hangup does.
+    assert sent == [] and caller_texts == []
 
-    # Twilio re-sending the same call does not text twice.
-    again = client.post("/api/twilio/voice/missed-call", data=params,
-                        headers={"X-Twilio-Signature": _signed(params)})
-    assert again.status_code == 200 and len(sent) == 1
+    status = {"CallSid": "CA-route-1", "From": "+15045557777", "CallStatus": "completed", "CallDuration": "3"}
+    status_url = "https://geauxleads.onrender.com/api/twilio/voice/missed-call/status"
+    done = client.post(
+        "/api/twilio/voice/missed-call/status",
+        data=status,
+        headers={"X-Twilio-Signature": RequestValidator(TOKEN).compute_signature(status_url, status)},
+    )
+    assert done.status_code == 200
+    assert len(sent) == 1 and "(504) 555-7777" in sent[0]
+    assert "Hung up before speaking" in sent[0]
+    assert len(caller_texts) == 1
+    assert caller_texts[0][0] == "+15045557777"
+    assert "Sorry we missed you" in caller_texts[0][1]
+
+    # Twilio re-sending the same hangup does not text twice.
+    again = client.post(
+        "/api/twilio/voice/missed-call/status",
+        data=status,
+        headers={"X-Twilio-Signature": RequestValidator(TOKEN).compute_signature(status_url, status)},
+    )
+    assert again.status_code == 200 and len(sent) == 1 and len(caller_texts) == 1
 
 
 def test_other_routes_stay_locked(client):

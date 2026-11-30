@@ -2978,15 +2978,14 @@ async def send_email_now(opp_id: str, request: Request):
 # Ryan's cell forwards unanswered calls to a Twilio number; Twilio posts the
 # call here. Twilio cannot send the app password, so the password middleware
 # lets this one path through and THIS route refuses anything without a valid
-# X-Twilio-Signature. TwiML goes back at once; the lead match, the capped
-# one-shot research, and the single SMS to Ryan run after the response.
+# X-Twilio-Signature. TwiML goes back at once. Ryan's text waits until the
+# caller has talked, left a voicemail, or hung up.
 # ============================================================================
 @api_router.post("/twilio/voice/missed-call")
 async def twilio_missed_call(request: Request, background: BackgroundTasks):
     from urllib.parse import parse_qsl
     from fastapi.responses import Response
     from services import missed_call_service as mcs
-    from services.perplexity_service import research_async as _pplx_caller_research
 
     if mcs.config_error():
         logger.warning("Missed-call webhook hit but not configured: %s", mcs.config_error())
@@ -2997,24 +2996,150 @@ async def twilio_missed_call(request: Request, background: BackgroundTasks):
     if not mcs.signature_valid(url, params, request.headers.get("x-twilio-signature", "")):
         return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
 
+    from services import phone_secretary_service as secretary
+
+    # Remember the call before TwiML goes back. The text to Ryan waits until
+    # the caller has talked, left a message, or hung up.
+    secretary.remember_call(params)
     if mcs.first_time_seen(params.get("CallSid", "")):
-        async def _load_leads():
-            osvc = get_opportunity_service()
-            return await _bg(osvc.all) if hasattr(osvc, "all") else []
-
-        async def _job():
-            try:
-                outcome = await mcs.handle_missed_call(
-                    params, load_leads=_load_leads, research=_pplx_caller_research,
-                )
-                logger.info("Missed call handled: outcome=%s matched=%s researched=%s sms=%s",
-                            outcome.get("outcome"), outcome.get("matched"),
-                            outcome.get("researched"), bool(outcome.get("sms_sid")))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Missed-call job failed: %s", str(e)[:200])
-
-        background.add_task(_job)
+        background.add_task(secretary.arm_status_callback, params.get("CallSid", ""))
     return Response(content=mcs.twiml_response(), media_type="application/xml")
+
+
+def _secretary_authorized(request: Request, params: Dict[str, str]) -> bool:
+    from services.missed_call_service import public_webhook_url, signature_valid
+    url = public_webhook_url(
+        request.url.path, request.url.query, str(request.url), request.headers,
+    )
+    return signature_valid(url, params, request.headers.get("x-twilio-signature", ""))
+
+
+def _secretary_deps():
+    """Lead list, research, and the opportunity service for a finished call."""
+    from services.perplexity_service import research_async as research
+
+    svc = get_opportunity_service()
+
+    async def load_leads():
+        return await _bg(svc.all) if hasattr(svc, "all") else []
+
+    return load_leads, research, svc
+
+
+@api_router.post("/twilio/voice/missed-call/turn")
+async def twilio_secretary_turn(request: Request, background: BackgroundTasks):
+    """Caller finished a sentence. Answer in one or two lines, or take a message."""
+    from services import missed_call_service as mcs
+    from services import phone_secretary_service as secretary
+
+    if mcs.config_error():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "missed_call_not_configured"})
+    params = await _twilio_form(request)
+    if not _secretary_authorized(request, params):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    try:
+        twiml, reason = await secretary.handle_turn(params)
+    except Exception as exc:  # noqa: BLE001 - the caller still gets a voicemail
+        logger.warning("Secretary turn failed, taking a message: %s", type(exc).__name__)
+        twiml, reason = secretary.record_twiml(), None
+    if reason:
+        load_leads, research, svc = _secretary_deps()
+        session = secretary.remember_call(params)
+
+        async def _finish():
+            try:
+                await secretary.finalize(
+                    session, params, reason,
+                    load_leads=load_leads, research=research, svc=svc,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Secretary finish failed: %s", type(exc).__name__)
+
+        background.add_task(_finish)
+    return _xml(twiml)
+
+
+@api_router.post("/twilio/voice/missed-call/recording")
+async def twilio_secretary_recording(request: Request, background: BackgroundTasks):
+    """Voicemail landed. Thank them, then log it and text Ryan."""
+    from services import missed_call_service as mcs
+    from services import phone_secretary_service as secretary
+
+    if mcs.config_error():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "missed_call_not_configured"})
+    params = await _twilio_form(request)
+    if not _secretary_authorized(request, params):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    session = secretary.take_recording(params)
+    load_leads, research, svc = _secretary_deps()
+
+    async def _finish():
+        try:
+            await secretary.finalize(
+                session, params, "voicemail",
+                load_leads=load_leads, research=research, svc=svc,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Secretary recording finish failed: %s", type(exc).__name__)
+
+    background.add_task(_finish)
+    return _xml(secretary.thanks_twiml())
+
+
+@api_router.post("/twilio/voice/missed-call/transcription")
+async def twilio_secretary_transcription(request: Request, background: BackgroundTasks):
+    """Late voicemail transcript. Updates the lead; texts Ryan only if he has not heard it."""
+    from services import missed_call_service as mcs
+    from services import phone_secretary_service as secretary
+
+    if mcs.config_error():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "missed_call_not_configured"})
+    params = await _twilio_form(request)
+    if not _secretary_authorized(request, params):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    session = secretary.take_recording(params)
+    load_leads, research, svc = _secretary_deps()
+
+    async def _finish():
+        try:
+            await secretary.finalize(
+                session, params, "transcription",
+                load_leads=load_leads, research=research, svc=svc,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Secretary transcription finish failed: %s", type(exc).__name__)
+
+    background.add_task(_finish)
+    return _xml(secretary.thanks_twiml())
+
+
+@api_router.post("/twilio/voice/missed-call/status")
+async def twilio_secretary_status(request: Request, background: BackgroundTasks):
+    """Call ended. Early hangups are texted from here; a finished talk is not texted twice."""
+    from services import missed_call_service as mcs
+    from services import phone_secretary_service as secretary
+
+    if mcs.config_error():
+        return JSONResponse(status_code=503, content={"ok": False, "error": "missed_call_not_configured"})
+    params = await _twilio_form(request)
+    if not _secretary_authorized(request, params):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    load_leads, research, svc = _secretary_deps()
+
+    async def _finish():
+        try:
+            outcome = await secretary.handle_status(
+                params, load_leads=load_leads, research=research, svc=svc,
+            )
+            logger.info(
+                "Secretary status: outcome=%s caller_sms=%s lead=%s",
+                outcome.get("outcome"), outcome.get("caller_sms"), bool(outcome.get("lead_id")),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Secretary status failed: %s", type(exc).__name__)
+
+    background.add_task(_finish)
+    return {"ok": True}
 
 
 @api_router.get("/twilio/missed-call/status")
