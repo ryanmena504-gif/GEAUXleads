@@ -26,6 +26,11 @@ OPEN_PATHS = frozenset({"/api/health", "/api/health/deep"})
 # X-Twilio-Signature (signed with TWILIO_AUTH_TOKEN) themselves instead.
 TWILIO_SIGNED_PATHS = frozenset({
     "/api/twilio/voice/missed-call",
+    # Phone secretary. Same signature check as the opening webhook.
+    "/api/twilio/voice/missed-call/turn",
+    "/api/twilio/voice/missed-call/recording",
+    "/api/twilio/voice/missed-call/transcription",
+    "/api/twilio/voice/missed-call/status",
     # Outbound calling. Twilio cannot send the app password; each route
     # checks X-Twilio-Signature itself. The button that places a call stays
     # behind the password.
