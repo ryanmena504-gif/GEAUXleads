@@ -34,9 +34,9 @@ Settings (Render > API service > Environment):
     MISSED_CALL_TWIML_MODE      "say" (default: short question, then listen)
                                 or "reject" (busy signal, Twilio bills $0)
     MISSED_CALL_GREETING        words for the opening <Say> (first 400 characters)
-    MISSED_CALL_VOICE           <Say> voice. Default Polly.Joanna-Generative
-                                (Amazon Polly Generative, language en-US):
-                                a warm conversational US English voice.
+    MISSED_CALL_VOICE           fallback <Say> voice when cached audio is not
+                                ready. Default Google.en-US-Chirp3-HD-Aoede.
+                                Cached OpenAI TTS (PHONE_TTS_*) plays first.
                                 Quotes or other characters that would break
                                 the TwiML fall back to that default.
     MISSED_CALL_VOICE_LANGUAGE  <Say> language. Default en-US. A value that
@@ -78,10 +78,12 @@ SECRETARY_PATHS = {
     "transcription": "/api/twilio/voice/missed-call/transcription",
     "status": "/api/twilio/voice/missed-call/status",
 }
-# Twilio <Say> voice is "{Provider}.{Voice}". Joanna-Generative is the
-# en-US Amazon Polly Generative voice Twilio documents for <Say>
+# Twilio <Say> voice is "{Provider}.{Voice}". This is only the fallback:
+# the secretary plays cached OpenAI TTS audio (services/voice_audio.py) when
+# it is ready. Google Chirp3-HD Aoede sounds less robotic than Polly
+# Joanna-Generative and is billed at the same Twilio generative TTS rate
 # (https://www.twilio.com/docs/voice/twiml/say/text-speech).
-DEFAULT_VOICE = "Polly.Joanna-Generative"
+DEFAULT_VOICE = "Google.en-US-Chirp3-HD-Aoede"
 DEFAULT_VOICE_LANGUAGE = "en-US"
 SMS_MAX_CHARS = 306  # two GSM-7 segments (153 each); keeps each text at <= 2 billed segments
 

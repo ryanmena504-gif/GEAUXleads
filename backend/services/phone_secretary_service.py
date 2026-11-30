@@ -34,6 +34,7 @@ from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape
 
+from services import voice_audio
 from services.field_norm import format_phone
 from services.missed_call_service import (
     NEW_ORLEANS,
@@ -81,6 +82,12 @@ _LICENSE_LINE = (
     "He holds a Louisiana business license, and his city license and "
     "insurance are in progress. He'll call you right back and walk you through it."
 )
+_THANKS_LINE = "Thanks. Ryan will call you back soon."
+_GOODBYE_LINE = "Perfect. I've got it, and Ryan will call you back soon."
+_GOT_IT_LINE = "I've got it. Ryan will call you back soon."
+_ASK_LINE = "What's your name, and what do you need done?"
+_AREA_LINE = "What part of town is the job in, and when's a good time for Ryan to call you back?"
+_REST_LINE = "No problem. Leave the rest after the beep, and Ryan will call you back."
 _EMPTY_SAY = {"", "unknown", "n/a", "none", "null"}
 
 _VOICEMAIL = re.compile(
@@ -268,11 +275,32 @@ def get_session(call_sid: str) -> Optional[CallSession]:
 
 
 # ---------------------------------------------------------------- TwiML
+def fixed_lines() -> List[str]:
+    """Every line the secretary can say word for word. Rendered at startup."""
+    return [
+        opening_greeting(), _RECORD_LINE, _THANKS_LINE, _GOODBYE_LINE, _GOT_IT_LINE,
+        _ASK_LINE, _AREA_LINE, _REST_LINE, _PRICE_LINE, _LICENSE_LINE,
+    ]
+
+
+async def warm_audio() -> int:
+    """Startup task: cache the fixed lines so the first caller hears <Play>."""
+    try:
+        return await voice_audio.prerender(fixed_lines())
+    except Exception as exc:  # noqa: BLE001 - never block startup
+        log.warning("Phone audio warmup failed: %s", type(exc).__name__)
+        return 0
+
+
 def _attr(value: str) -> str:
     return escape(value, _XML_ATTR)
 
 
 def _say(text: str) -> str:
+    """Cached human-sounding audio when it is ready, else Twilio <Say>."""
+    url = voice_audio.audio_url(text)
+    if url:
+        return f"<Play>{escape(url)}</Play>"
     voice = _attr(say_voice())
     language = _attr(say_language())
     return f'<Say language="{language}" voice="{voice}">{escape(text)}</Say>'
@@ -307,7 +335,7 @@ def opening_twiml() -> str:
     inner = _gather(opening_greeting(), secretary_url("turn"))
     inner += _say(_RECORD_LINE)
     inner += _record(secretary_url("recording"))
-    inner += _say("Thanks. Ryan will call you back soon.")
+    inner += _say(_THANKS_LINE)
     inner += "<Hangup/>"
     return _response(inner)
 
@@ -323,18 +351,18 @@ def gather_twiml(text: str) -> str:
 def record_twiml(preface: str = "") -> str:
     line = _clamp_say(preface) or _RECORD_LINE
     inner = _say(line) + _record(secretary_url("recording"))
-    inner += _say("Thanks. Ryan will call you back soon.")
+    inner += _say(_THANKS_LINE)
     inner += "<Hangup/>"
     return _response(inner)
 
 
 def goodbye_twiml(text: str) -> str:
-    line = _clamp_say(text) or "Perfect. I've got it, and Ryan will call you back soon."
+    line = _clamp_say(text) or _GOODBYE_LINE
     return _response(_say(line) + "<Hangup/>")
 
 
 def thanks_twiml() -> str:
-    return _response(_say("Thanks. Ryan will call you back soon.") + "<Hangup/>")
+    return _response(_say(_THANKS_LINE) + "<Hangup/>")
 
 
 # ---------------------------------------------------------------- listening
@@ -452,20 +480,17 @@ def scripted_next(session: CallSession) -> Tuple[str, str]:
     """Guided question when the model is off, slow, or unusable."""
     if session.user_turns >= MAX_USER_TURNS:
         if session.name or session.project:
-            return "I've got it. Ryan will call you back soon.", "goodbye"
+            return _GOT_IT_LINE, "goodbye"
         return _RECORD_LINE, "voicemail"
     if not session.name and not session.project:
-        return "What's your name, and what do you need done?", "ask"
+        return _ASK_LINE, "ask"
     if not session.project:
         who = _first_name(session.name)
         prefix = f"Thanks, {who}. " if who else "Thanks. "
         return prefix + "What kind of work is it, a shower, plaster, or something else?", "ask"
     if not session.area or not session.callback_time:
-        return (
-            "What part of town is the job in, and when's a good time for Ryan to call you back?",
-            "ask",
-        )
-    return "Perfect. I've got it, and Ryan will call you back soon.", "goodbye"
+        return _AREA_LINE, "ask"
+    return _GOODBYE_LINE, "goodbye"
 
 
 def _apply_model_slots(session: CallSession, decision: Dict[str, Any]) -> None:
@@ -500,7 +525,7 @@ def interpret(session: CallSession, speech: str, decision: Optional[Dict[str, An
         say, nxt = scripted_next(session)
     if session.user_turns >= MAX_USER_TURNS and nxt == "ask":
         if session.name or session.project:
-            return "I've got it. Ryan will call you back soon.", "goodbye"
+            return _GOT_IT_LINE, "goodbye"
         return _RECORD_LINE, "voicemail"
     return say, nxt
 
@@ -564,9 +589,7 @@ async def handle_turn(
     if _VOICEMAIL.search(speech) or _DETAIL.search(speech):
         absorb(session, speech)
         session.phase = "recording"
-        return record_twiml(
-            "No problem. Leave the rest after the beep, and Ryan will call you back."
-        ), None
+        return record_twiml(_REST_LINE), None
     absorb(session, speech)
     decision = None
     try:
@@ -576,6 +599,9 @@ async def handle_turn(
         decision = None
     say, nxt = interpret(session, speech, decision)
     session.turns.append({"role": "assistant", "text": say[:280]})
+    # Same voice as the greeting when TTS answers inside the budget; else <Say>.
+    spoken = _clamp_say(say) if nxt != "ask" else say
+    await voice_audio.render_within(spoken or say)
     if nxt == "voicemail":
         session.phase = "recording"
         return record_twiml(say), None

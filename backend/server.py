@@ -63,6 +63,14 @@ async def lifespan(_app: FastAPI):
         get_slack_alerter()
     except Exception:
         logging.getLogger("bloodhound").exception("Slack alerter init failed at startup")
+    # Phone secretary: render the fixed lines (greeting, voicemail prompt)
+    # with the human-sounding voice in the background, so the first caller
+    # hears <Play> of cached audio instead of waiting on <Say> synthesis.
+    try:
+        from services import phone_secretary_service as _secretary
+        _app.state.phone_audio_task = asyncio.create_task(_secretary.warm_audio())
+    except Exception:
+        logging.getLogger("bloodhound").exception("Phone audio warmup did not start")
     # Research does not start from this process. A restart used to arm a
     # 24-hour timer and could spend the day's cap ten minutes after every
     # deploy. The morning cron calls POST /api/enrichment/run instead.
@@ -3146,7 +3154,30 @@ async def twilio_secretary_status(request: Request, background: BackgroundTasks)
 async def twilio_missed_call_status():
     """Behind the app password. Free Twilio account read; sends no text."""
     from services import missed_call_service as mcs
-    return await _bg(mcs.credentials_check)
+    from services import phone_secretary_service as secretary
+    from services import voice_audio
+    out = await _bg(mcs.credentials_check)
+    if isinstance(out, dict):
+        lines = secretary.fixed_lines()
+        out["voice_audio"] = voice_audio.status(lines)
+        out["voice_audio"]["greeting_url"] = voice_audio.audio_url(lines[0])
+    return out
+
+
+@api_router.get("/twilio/voice/audio/{name}")
+async def twilio_voice_audio(name: str):
+    """Cached secretary audio for Twilio <Play>. Public: Twilio fetches it
+    without the app password. Keys are salted hashes, so lines cannot be
+    listed or guessed; unknown keys are 404."""
+    from fastapi.responses import Response
+    from services import voice_audio
+
+    key = name[:-4] if name.endswith(".mp3") else name
+    data = voice_audio.get_audio(key)
+    if data is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "not_found"})
+    return Response(content=data, media_type="audio/mpeg",
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ============================================================================
@@ -3436,6 +3467,10 @@ async def require_app_password(request: Request, call_next):
     if not path.startswith("/api/") or path.rstrip("/") in ("/api/health", "/api/health/deep"):
         return await call_next(request)
     from services.access_control import is_twilio_signed_path, password_failure, presented_app_password
+    if request.method in ("GET", "HEAD") and path.startswith("/api/twilio/voice/audio/"):
+        # Twilio <Play> fetches cached secretary audio without a password.
+        # Only salted, unguessable keys are served (see voice_audio.py).
+        return await call_next(request)
     if request.method == "POST" and is_twilio_signed_path(path):
         # The route itself rejects a missing or wrong X-Twilio-Signature.
         return await call_next(request)
