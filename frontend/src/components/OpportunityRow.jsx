@@ -53,6 +53,9 @@ export const OpportunityRow = ({ opp }) => (
           {opp.project_type && (
             <span>· {opp.project_type}</span>
           )}
+          {opp.party_label && (
+            <span data-testid={`opp-party-${opp.id}`}>· {opp.party_label}</span>
+          )}
           {opp.source && (
             <span>· Found on {sourceLabel(opp.source)}</span>
           )}

@@ -182,6 +182,13 @@ def is_residential_permit(opp: Dict[str, Any]) -> bool:
     Used to choose the assessor/homeowner lookup. Commercial and partner
     leads stay on the business contact finder.
     """
+    from services.permit_fit import PARTY_CONTRACTOR, PARTY_OWNER, party_of
+    kind = party_of(opp)
+    # Pitch the GC, not the resident's phone, when the permit names a contractor.
+    if kind == PARTY_CONTRACTOR:
+        return False
+    if kind == PARTY_OWNER:
+        return True
     source = _norm(opp.get("source"))
     category = _norm(opp.get("source_category"))
     has_permit = bool(clean_text(opp.get("permit_number"))) or "permit" in source or category == "permit"
