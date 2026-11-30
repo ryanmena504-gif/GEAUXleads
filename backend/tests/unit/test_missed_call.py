@@ -38,6 +38,7 @@ def env(monkeypatch):
     monkeypatch.delenv("MISSED_CALL_GREETING", raising=False)
     monkeypatch.delenv("MISSED_CALL_VOICE", raising=False)
     monkeypatch.delenv("MISSED_CALL_VOICE_LANGUAGE", raising=False)
+    monkeypatch.setenv("PHONE_TTS", "off")
 
 
 def _run(params, *, research=None, leads=LEADS, budget=None):
@@ -98,7 +99,7 @@ def test_twiml_listens_at_once_and_reject_still_hangs_up_busy(env, monkeypatch):
     assert gather.get("bargeIn") == "true"
     assert gather.get("actionOnEmptyResult") == "true"
     assert gather.get("action", "").endswith("/api/twilio/voice/missed-call/turn")
-    assert say.get("voice") == "Polly.Joanna-Generative"
+    assert say.get("voice") == mcs.DEFAULT_VOICE
     assert say.get("language") == "en-US"
     assert say.text == mcs.DEFAULT_GREETING
     assert root.find("Gather/Hangup") is None
@@ -149,7 +150,7 @@ def test_twiml_voice_override_and_invalid_fallback(env, monkeypatch):
     monkeypatch.setenv("MISSED_CALL_VOICE_LANGUAGE", "not a language")
     say = ElementTree.fromstring(mcs.twiml_response()).find("Gather/Say")
     assert say is not None
-    assert say.get("voice") == "Polly.Joanna-Generative"
+    assert say.get("voice") == mcs.DEFAULT_VOICE
     assert say.get("language") == "en-US"
 
 
@@ -310,7 +311,7 @@ def test_route_needs_no_password_but_a_valid_twilio_signature(client, monkeypatc
                      headers={"X-Twilio-Signature": _signed(params)})
     assert ok.status_code == 200
     assert ok.headers["content-type"].startswith("application/xml")
-    assert 'voice="Polly.Joanna-Generative"' in ok.text
+    assert f'voice="{mcs.DEFAULT_VOICE}"' in ok.text
     assert "Ryan's assistant" in ok.text
     assert 'input="speech"' in ok.text and 'bargeIn="true"' in ok.text
     # Answering does not text anyone. The hangup does.
