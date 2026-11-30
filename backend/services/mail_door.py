@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from services.enrichment_attempts import should_drop_for_no_contact
 from services.field_norm import clean_text, has_address, is_valid_email, is_valid_phone, resolved_email, resolved_phone
+from services.permit_fit import PARTY_CONTRACTOR, PARTY_OWNER, PARTY_PLANNING, annotate_party, party_of
 
 MAIL_DOOR = "mail-door"
 NO_CONTACT_REASON = "no usable contact"
@@ -209,7 +210,10 @@ def disposition(record: Dict[str, Any]) -> str:
         return SKIP
     if is_exterior_only(record):
         return PASS_EXTERIOR
-    if not is_interior_job(record):
+    # A permit or City Planning row we already marked in-lane stays, even
+    # when the official description says "hotel" and never says "bathroom".
+    marked = party_of(record)
+    if not is_interior_job(record) and marked not in {PARTY_OWNER, PARTY_CONTRACTOR, PARTY_PLANNING}:
         return SKIP
     if has_property_address(record) and not has_phone(record) and not has_email(record):
         return KEEP_MAIL_DOOR
@@ -222,6 +226,11 @@ def phone_text_block_reason(record: Dict[str, Any]) -> Optional[str]:
         return "no-phone"
     if is_permit_or_sale(record) and not has_phone_consent(record):
         return "permit-or-sale-no-consent"
+    # City Planning rows are not stored as source Permit. They are still
+    # public-record leads: no cold text, and no cold call to an owner-builder.
+    kind = party_of(record)
+    if kind in {PARTY_OWNER, PARTY_CONTRACTOR, PARTY_PLANNING} and not has_phone_consent(record):
+        return "public-record-no-consent"
     return None
 
 
@@ -231,6 +240,9 @@ def guard_phone_text_mission(mission: str, record: Dict[str, Any]) -> str:
         return mission
     if not phone_text_block_reason(record):
         return mission
+    # An owner-builder with a public-record number is a door card, not a call.
+    if party_of(record) == PARTY_OWNER and not has_email(record):
+        return "Visit Property"
     if has_email(record):
         return "Send Email"
     if disposition(record) == KEEP_MAIL_DOOR:
@@ -248,6 +260,7 @@ def annotate_mail_door(opp: Dict[str, Any]) -> Dict[str, Any]:
         opp["contact_channel"] = opp.get("contact_channel") or opp.get("first_contact_channel")
     opp["phone_text_block"] = phone_text_block_reason(opp)
     opp["keep_disposition"] = kind
+    annotate_party(opp)
     return opp
 
 

@@ -694,6 +694,12 @@ const OpportunityDetail = () => {
                 <KV label="Company" value={opp.company} testId="kv-company" />
                 <KV label="Applicant" value={opp.applicant} />
                 <KV label="Contractor on record" value={opp.contractor} />
+                <KV label="Who this is" value={opp.party_label} />
+                {opp.outreach_note && (
+                  <p className="sm:col-span-2 text-[13px] text-[var(--bh-ink-2)] leading-snug" data-testid="outreach-note">
+                    {opp.outreach_note}
+                  </p>
+                )}
                 <KV label="Owner" value={opp.owner} />
                 <KV label="Owner mailing address" value={opp.owner_mailing_address} testId="kv-owner-mailing" />
               </div>

@@ -2639,6 +2639,45 @@ async def run_enrichment(
     return {"ok": True, "status": "triggered", "message": "Enrichment batch running."}
 
 
+@api_router.post("/public-intake/run")
+async def run_public_intake_route(
+    dry_run: bool = False,
+    x_cron_secret: Optional[str] = Header(None, alias="X-Cron-Secret"),
+):
+    """File high-fit New Orleans permits and City Planning cases.
+
+    Free city open data only. No paid lookup, and a failed pull is not
+    retried. The morning cron is the caller. `dry_run=true` ranks the
+    leads and writes nothing. A real run writes at most
+    PUBLIC_INTAKE_DAILY_CAP new leads (default 12) into the existing
+    Leads and Raw Signals fields.
+    """
+    _cron_guard(x_cron_secret)
+    from services.public_intake_service import airtable_store_from_env, run_public_intake
+
+    store = await _bg(airtable_store_from_env)
+    if store is None and not dry_run:
+        raise HTTPException(status_code=503, detail="Airtable is not configured")
+    result = await _bg(run_public_intake, dry_run=dry_run, store=store)
+    if not result.get("ok", True):
+        raise HTTPException(status_code=502, detail=result.get("error") or "Public intake failed")
+    try:
+        get_audit_log().record(
+            action="public_intake",
+            entity_id="system",
+            outcome="accepted",
+            reason=(
+                f"Public intake dry_run={dry_run} created={result.get('created')} "
+                f"candidates={result.get('candidates')} failed={result.get('failed')}"
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("audit record failed — continuing anyway")
+    if not dry_run and result.get("created") and hasattr(get_opportunity_service(), "force_refresh"):
+        await _bg(get_opportunity_service().force_refresh)
+    return result
+
+
 @api_router.post("/opportunities/{opp_id}/find-contact")
 async def trigger_find_contact(opp_id: str):
     """Contact Finder: one lookup, then write the contact onto the lead.

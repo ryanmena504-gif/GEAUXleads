@@ -23,6 +23,43 @@ const PERSON_FIELDS = ["contact_name", "decision_maker", "owner", "applicant", "
 
 const text = (value) => (value == null ? "" : String(value).trim());
 
+const OWNER_BUILDER = /\b(?:owner[\s/-]*builders?|homeowners?|owner occupants?|self|myself)\b|^(?:n\/?a|na|none|null|unknown|tbd|owner)$/i;
+
+const sameName = (left, right) => {
+  const norm = (value) => text(value).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const a = norm(left);
+  const b = norm(right);
+  return Boolean(a && b && a === b);
+};
+
+/**
+ * contractor_of_record, owner_builder, city_planning, or unknown.
+ * A company on Contact company is not a contractor of record. The permit's
+ * Contractor field, or an explicit Party line, is.
+ */
+export const partyKind = (opp) => {
+  const marked = text(opp?.party_kind);
+  if (marked === "contractor_of_record" || marked === "owner_builder" || marked === "city_planning") {
+    return marked;
+  }
+  const blob = [opp?.notes, opp?.evidence_summary, opp?.public_contact_evidence, opp?.why_matters]
+    .map(text)
+    .join(" ");
+  const found = blob.match(/party:\s*(contractor-of-record|owner-builder|city-planning)\b/i);
+  if (found) {
+    return {
+      "contractor-of-record": "contractor_of_record",
+      "owner-builder": "owner_builder",
+      "city-planning": "city_planning",
+    }[found[1].toLowerCase()];
+  }
+  const contractor = text(opp?.contractor);
+  if (!contractor) return "unknown";
+  if (OWNER_BUILDER.test(contractor)) return "owner_builder";
+  if (sameName(contractor, opp?.owner) && !looksLikeBusiness(opp?.owner)) return "owner_builder";
+  return "contractor_of_record";
+};
+
 const soften = (value) => text(value).replace(/[_-]+/g, " ");
 
 const scopeText = (opp) =>
@@ -80,7 +117,9 @@ export const SKIP = "skip";
 export const disposition = (opp) => {
   if (!opp) return SKIP;
   if (isExteriorOnly(opp)) return PASS_EXTERIOR;
-  if (!isInteriorJob(opp)) return SKIP;
+  const marked = partyKind(opp);
+  const inLane = marked === "owner_builder" || marked === "contractor_of_record" || marked === "city_planning";
+  if (!isInteriorJob(opp) && !inLane) return SKIP;
   if (hasPropertyAddress(opp) && !hasContactChannel(opp)) return KEEP_MAIL_DOOR;
   return KEEP;
 };
@@ -118,6 +157,10 @@ const hasPhone = (opp) => hasContactChannel(opp) && Boolean(text(opp?.contact_ph
 export const phoneTextBlockReason = (opp) => {
   if (!hasPhone(opp)) return "no-phone";
   if (isPermitOrSale(opp) && !hasPhoneConsent(opp)) return "permit-or-sale-no-consent";
+  const party = partyKind(opp);
+  if ((party === "owner_builder" || party === "contractor_of_record" || party === "city_planning") && !hasPhoneConsent(opp)) {
+    return "public-record-no-consent";
+  }
   return null;
 };
 
@@ -131,6 +174,7 @@ export const phoneTextMission = (opp, mission) => {
   const current = mission || opp?.daily_mission;
   if (current !== "Call Today" && current !== "Send Text") return current;
   if (!phoneTextBlockReason(opp)) return current;
+  if (partyKind(opp) === "owner_builder" && !hasEmail(opp)) return "Visit Property";
   if (hasEmail(opp)) return "Send Email";
   if (isMailDoorLead(opp)) return "Visit Property";
   return "Research First";

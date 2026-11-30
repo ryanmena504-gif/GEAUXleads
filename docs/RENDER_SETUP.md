@@ -48,7 +48,7 @@ The website (static site) can stay on the free static plan.
 
 ## 6. Create the morning research job
 
-The job runs once a day at 13:00 UTC (7:00 AM Central in winter, 8:00 AM Central in summer). The script runs whenever the cron fires. It researches at most 10 leads. It does not send email. A failed paid lookup is not retried.
+The job runs once a day at 13:00 UTC (7:00 AM Central in winter, 8:00 AM Central in summer). The script runs whenever the cron fires. It first files up to 12 new high-fit New Orleans permits and City Planning cases from the free city feed (`PUBLIC_INTAKE_DAILY_CAP`, default 12; set `PUBLIC_INTAKE_ENABLED=false` to pause that pull). Then it researches at most 10 leads. It does not send email or text. A failed paid lookup is not retried, and a failed permit pull does not cancel research.
 
 Render → **New** → **Cron Job**:
 

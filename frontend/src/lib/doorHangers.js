@@ -7,7 +7,7 @@
  * streets together, house numbers in order.
  */
 import { hasContactChannel } from "./contact";
-import { isMailDoorLead, isNoContactPass, staysPassed } from "./mailDoor";
+import { isMailDoorLead, isNoContactPass, partyKind, staysPassed } from "./mailDoor";
 
 const CLOSED = new Set(["Won", "Lost", "Disqualified"]);
 
@@ -64,6 +64,10 @@ export const isDoorHangerLead = (opp) => {
   if (!opp || opp.status === "Won" || opp.status === "Lost") return false;
   if (!addressOf(opp) || hasContactChannel(opp)) return false;
   if (staysPassed(opp)) return false;
+  const party = partyKind(opp);
+  // A GC on the permit is an email, not a knock on the homeowner's door.
+  // A City Planning case is not a door yet.
+  if (party === "contractor_of_record" || party === "city_planning") return false;
   if (opp.status === "Disqualified") {
     return isNoContactPass(opp) && isMailDoorLead(opp);
   }

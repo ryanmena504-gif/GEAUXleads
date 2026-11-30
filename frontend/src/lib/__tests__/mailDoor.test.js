@@ -65,3 +65,31 @@ test("permit leads are not put in the call or text queue without consent", () =>
   expect(phoneTextMission({ ...withPhone, sms_permission: "Yes" })).toBe("Call Today");
   expect(phoneTextMission(tub, "Call Today")).toBe("Visit Property");
 });
+
+test("an owner-builder with a phone is a visit, and a contractor is not a door knock", () => {
+  const owner = {
+    ...tub,
+    status: "New",
+    contact_phone: "504-231-8890",
+    notes: "Party: owner-builder",
+    daily_mission: "Call Today",
+  };
+  expect(phoneTextMission(owner)).toBe("Visit Property");
+  const gc = {
+    ...tub,
+    status: "New",
+    contractor: "Quillen Construction Group LLC",
+    notes: "Party: contractor-of-record",
+  };
+  expect(isDoorHangerLead(gc)).toBe(false);
+  const planning = {
+    id: "hotel",
+    status: "New",
+    source: "Other ",
+    project_address: "327 Tchoupitoulas St, New Orleans, LA 70130",
+    notes: "Party: city-planning",
+    contact_phone: "504-231-8890",
+  };
+  expect(phoneTextMission(planning, "Send Text")).toBe("Research First");
+  expect(isDoorHangerLead({ ...planning, contact_phone: "" })).toBe(false);
+});
