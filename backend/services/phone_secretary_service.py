@@ -107,6 +107,26 @@ _VM_CALLER_TEXT = (
     "Hey, it's The Shirtless Handyman. Sorry I missed you, I'm on a job. "
     "Text me what you need, plus photos if you can, and I'll get right back to you."
 )
+# Text-first mode (PHONE_MODE=text_first, the default since Dec 1): the
+# greeting asks callers to hang up and answer a text, with voicemail as the
+# backup. PHONE_MODE=voicemail or PHONE_MODE=secretary switch back.
+_TF_GREETING = (
+    "Hey, you've reached The Shirtless Handyman. Ryan's on a job right now. "
+    "Hang up and I'll text you in a few seconds. Just send a photo of the project. "
+    "Or leave a message after the beep."
+)
+_TF_CALLER_TEXT = (
+    "Hey, it's The Shirtless Handyman. Sorry I missed you, Ryan's on a job. "
+    "What's the project, and what neighborhood are you in? Send a photo or two "
+    "and he'll get back to you fast. Reply STOP to opt out."
+)
+_TF_HELP_TEXT = (
+    "The Shirtless Handyman, New Orleans. Text the project, neighborhood, and a photo "
+    "and Ryan will get back to you. Reply STOP to opt out."
+)
+_FOLLOWUP_MARKER = "text-first follow-up"
+_ZIP = re.compile(r"\b70[0-9]{3}\b")
+_HELP_WORDS = {"help", "info"}
 _EMPTY_SAY = {"", "unknown", "n/a", "none", "null"}
 
 _VOICEMAIL = re.compile(
@@ -190,6 +210,7 @@ next is "ask", "voicemail", or "goodbye". Leave a slot empty if you do not know 
 _sessions: Dict[str, "CallSession"] = {}
 _confirmations: Dict[str, datetime] = {}
 _opt_outs: set = set()
+_followups: Dict[str, datetime] = {}
 _phone_leads: Dict[str, str] = {}
 _lock = threading.Lock()
 
@@ -253,6 +274,7 @@ def reset_state() -> None:
         _confirmations.clear()
         _opt_outs.clear()
         _phone_leads.clear()
+        _followups.clear()
 
 
 def remember_opt_out(digits: Optional[str]) -> None:
@@ -296,9 +318,11 @@ def get_session(call_sid: str) -> Optional[CallSession]:
 
 # ---------------------------------------------------------------- TwiML
 def phone_mode() -> str:
-    """"voicemail" (default) or "secretary" (AI conversation)."""
-    raw = (os.environ.get("PHONE_MODE") or "voicemail").strip().lower()
-    return "secretary" if raw == "secretary" else "voicemail"
+    """"text_first" (default), "voicemail", or "secretary" (AI conversation)."""
+    raw = (os.environ.get("PHONE_MODE") or "text_first").strip().lower().replace("-", "_")
+    if raw in {"secretary", "voicemail"}:
+        return raw
+    return "text_first"
 
 
 def record_calls() -> bool:
@@ -309,7 +333,7 @@ def record_calls() -> bool:
 def fixed_lines() -> List[str]:
     """Every line the secretary can say word for word. Rendered at startup."""
     return [
-        _VM_GREETING, opening_greeting(), _RECORD_LINE, _THANKS_LINE, _GOODBYE_LINE, _GOT_IT_LINE,
+        _TF_GREETING, _VM_GREETING, opening_greeting(), _RECORD_LINE, _THANKS_LINE, _GOODBYE_LINE, _GOT_IT_LINE,
         _ASK_LINE, _AREA_LINE, _REST_LINE, _PRICE_LINE, _LICENSE_LINE,
     ]
 
@@ -372,16 +396,19 @@ def _record(action: str) -> str:
     )
 
 
-def voicemail_twiml() -> str:
-    """Voicemail mode: greeting, beep, record. No Gather, no AI."""
-    inner = _say(_VM_GREETING) + _record(secretary_url("recording"))
+def voicemail_twiml(greeting: str = "") -> str:
+    """Voicemail and text-first modes: greeting, beep, record. No Gather, no AI."""
+    inner = _say(greeting or _VM_GREETING) + _record(secretary_url("recording"))
     inner += _say(_THANKS_LINE) + "<Hangup/>"
     return _response(inner)
 
 
 def opening_twiml() -> str:
     """First thing the caller hears. They can talk over it. Silence still records."""
-    if phone_mode() == "voicemail":
+    mode = phone_mode()
+    if mode == "text_first":
+        return voicemail_twiml(_TF_GREETING)
+    if mode == "voicemail":
         return voicemail_twiml()
     inner = _gather(opening_greeting(), secretary_url("turn"))
     inner += _say(_RECORD_LINE)
@@ -775,6 +802,8 @@ def _confirmation_on_lead(lead: Dict[str, Any], now: datetime) -> bool:
 
 
 def caller_body(session: CallSession) -> str:
+    if phone_mode() == "text_first":
+        return _TF_CALLER_TEXT
     if phone_mode() == "voicemail":
         return _VM_CALLER_TEXT
     if session.left_details():
@@ -1146,6 +1175,31 @@ async def finalize(
     session.lead_id = persist_call(session, leads, svc, when)
     detail = ryan_detail(session)
 
+    # Text the caller first (they were told "I'll text you in a few seconds"),
+    # then tell Ryan whether the text went out.
+    block = caller_sms_block_reason(session.digits, leads, when)
+    caller_sms: str
+    if block or not session.digits:
+        caller_sms = block or "hidden number"
+        text_line = f"No text sent ({caller_sms})"
+    else:
+        body = caller_body(session)
+        caller_sender = send_caller or send_caller_sms
+        sid = caller_sender("+1" + session.digits, body)
+        caller_sms = sid or "failed"
+        text_line = "Text sent" if sid else "Text FAILED"
+        if sid:
+            with _lock:
+                _confirmations[session.digits] = when
+            if svc is not None and session.lead_id:
+                _write_activity(
+                    svc,
+                    session.lead_id,
+                    "sms",
+                    f"caller confirmation SMS {when.isoformat()}",
+                )
+    detail = f"{detail}\n{text_line}" if detail else text_line
+
     async def _reuse_leads() -> List[Dict[str, Any]]:
         return leads
 
@@ -1159,24 +1213,7 @@ async def finalize(
     )
     result["lead_id"] = session.lead_id
     result["reason"] = reason
-    block = caller_sms_block_reason(session.digits, leads, when)
-    if block or not session.digits:
-        result["caller_sms"] = block or "hidden number"
-        return result
-    body = caller_body(session)
-    sender = send_caller or send_caller_sms
-    sid = sender("+1" + session.digits, body)
-    result["caller_sms"] = sid or "failed"
-    if sid:
-        with _lock:
-            _confirmations[session.digits] = when
-        if svc is not None and session.lead_id:
-            _write_activity(
-                svc,
-                session.lead_id,
-                "sms",
-                f"caller confirmation SMS {when.isoformat()}",
-            )
+    result["caller_sms"] = caller_sms
     return result
 
 
@@ -1254,12 +1291,121 @@ def inbound_alert(digits: Optional[str], body: str, media: List[str], lead: Opti
         who = str(lead.get("decision_maker") or lead.get("name") or "").strip()
         if who:
             lines.append(who)
+    job, _ = _extract_project(body or "")
+    area = _area_in(body or "")
+    if job:
+        lines.append(f"Job: {job}")
+    if area:
+        lines.append(f"Area: {area}")
     if body:
         lines.append(body[:180])
     if media:
         lines.append(f"{len(media)} photo(s)")
         lines.append(media[0][:160])
     return plain_text("\n".join(lines), 450)
+
+
+# ---------------------------------------------------------------- text-first replies
+def _area_in(text: str) -> str:
+    area = _extract_area(text or "")
+    if area:
+        return area
+    match = _ZIP.search(text or "")
+    return match.group(0) if match else ""
+
+
+def is_help(body: str) -> bool:
+    return re.sub(r"[^a-z]", "", (body or "").lower()) in _HELP_WORDS
+
+
+def _texted_recently(digits: str, leads: List[Dict[str, Any]], now: datetime) -> bool:
+    """True when we sent this number the call text-back in the last 7 days."""
+    with _lock:
+        sent_at = _confirmations.get(digits)
+    if sent_at and now - sent_at < timedelta(days=7):
+        return True
+    for lead in match_leads(digits, leads):
+        blob = str(lead.get("activity_log_raw") or "") + "\n" + str(lead.get("notes") or "")
+        if "caller confirmation SMS" in blob:
+            return True
+    return False
+
+
+def _followed_up(digits: str, leads: List[Dict[str, Any]]) -> bool:
+    with _lock:
+        if digits in _followups:
+            return True
+    for lead in match_leads(digits, leads):
+        blob = str(lead.get("activity_log_raw") or "") + "\n" + str(lead.get("notes") or "")
+        if _FOLLOWUP_MARKER in blob:
+            return True
+    return False
+
+
+def missing_pieces(digits: str, body: str, media: List[str], leads: List[Dict[str, Any]]) -> List[str]:
+    """What a text-first reply still lacks: project, area, photo. Looks at
+    this text plus earlier texts on the lead, so a second reply that fills
+    the gap is not asked again."""
+    earlier = " ".join(
+        str(lead.get("notes") or "") for lead in match_leads(digits, leads)
+    )
+    text = f"{earlier} {body or ''}"
+    words = [w for w in re.findall(r"[A-Za-z']+", body or "") if len(w) > 2]
+    has_project = bool(_extract_project(text)[0]) or len(words) >= 4
+    has_area = bool(_area_in(text))
+    has_photo = bool(media) or "Photo: http" in earlier
+    missing = []
+    if not has_project:
+        missing.append("project")
+    if not has_area:
+        missing.append("area")
+    if not has_photo:
+        missing.append("photo")
+    return missing
+
+
+def followup_text(missing: List[str]) -> str:
+    asks = []
+    if "project" in missing:
+        asks.append("what's the project")
+    if "area" in missing:
+        asks.append("what neighborhood are you in")
+    if asks:
+        line = "Thanks! Quick one: " + " and ".join(asks) + "?"
+        if "photo" in missing:
+            line += " A photo helps too."
+        return line
+    return "Thanks! Can you send a photo or two of the space?"
+
+
+def text_first_followup(
+    digits: Optional[str],
+    body: str,
+    media: List[str],
+    leads: List[Dict[str, Any]],
+    svc: Any,
+    lead_id: Optional[str],
+    now: Optional[datetime] = None,
+    send_caller: Optional[Callable[[str, str], Optional[str]]] = None,
+) -> Optional[str]:
+    """At most ONE short follow-up per number, only to callers we texted
+    back, only when their reply is missing something. Never chit-chat."""
+    when = now or datetime.now(NEW_ORLEANS)
+    if not digits or phone_mode() != "text_first":
+        return None
+    if caller_sms_block_reason(digits, [], when) in {"shop number", "owner", "non-lead", "opted out"}:
+        return None
+    if not _texted_recently(digits, leads, when) or _followed_up(digits, leads):
+        return None
+    missing = missing_pieces(digits, body, media, leads)
+    if not missing:
+        return None
+    with _lock:
+        _followups[digits] = when
+    sid = (send_caller or send_caller_sms)("+1" + digits, followup_text(missing))
+    if svc is not None and lead_id:
+        _write_activity(svc, str(lead_id), "sms", f"{_FOLLOWUP_MARKER} {when.isoformat()} asked: {','.join(missing)}")
+    return sid
 
 
 def media_urls(params: Dict[str, str]) -> List[str]:

@@ -66,18 +66,25 @@ def handle_inbound(
     leads: List[Dict[str, Any]],
     svc: Any,
     alert: Optional[Callable[[str], Optional[str]]] = None,
+    reply: Optional[Callable[[str, str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
-    """STOP and START update the lead. Any other text is logged and sent to Ryan.
+    """STOP and START update the lead. HELP gets one info reply. Any other
+    text is logged and sent to Ryan; a text-first caller whose reply is
+    missing the project, neighborhood, or a photo gets ONE follow-up.
 
     alert defaults to the missed-call SMS (Ryan's cell). Tests pass their own.
     A STOP does not text Ryan and does not text the caller back.
     """
     from services.phone_secretary_service import (
+        _TF_HELP_TEXT,
         forget_opt_out,
         inbound_alert,
+        is_help,
         media_urls,
         persist_text,
         remember_opt_out,
+        send_caller_sms,
+        text_first_followup,
     )
 
     action = contact.inbound_keyword(params.get("Body") or "")
@@ -102,6 +109,14 @@ def handle_inbound(
 
     body = " ".join(str(params.get("Body") or "").split())
     media = media_urls(params)
+    if digits and is_help(body) and not media:
+        # HELP / INFO: who we are and how to stop. Not forwarded to Ryan.
+        try:
+            (reply or send_caller_sms)("+1" + digits, _TF_HELP_TEXT)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("HELP reply failed: %s", type(exc).__name__)
+        log.info("Inbound SMS action=help")
+        return {"action": "help", "matched": 0}
     if not body and not media:
         log.info("Inbound SMS action=ignored matches=0")
         return {"action": "ignored", "matched": 0}
@@ -113,5 +128,12 @@ def handle_inbound(
     except Exception as exc:  # noqa: BLE001
         log.warning("Inbound SMS alert failed: %s", type(exc).__name__)
         sent = None
-    log.info("Inbound SMS action=reply matches=%s", len(matches))
-    return {"action": "reply", "matched": len(matches), "lead_id": lead_id, "alerted": bool(sent)}
+    followup = None
+    try:
+        followup = text_first_followup(digits, body, media, leads, svc, lead_id,
+                                       send_caller=reply)
+    except Exception as exc:  # noqa: BLE001 - the reply is already saved and forwarded
+        log.warning("Text-first follow-up failed: %s", type(exc).__name__)
+    log.info("Inbound SMS action=reply matches=%s followup=%s", len(matches), bool(followup))
+    return {"action": "reply", "matched": len(matches), "lead_id": lead_id,
+            "alerted": bool(sent), "followup": bool(followup)}

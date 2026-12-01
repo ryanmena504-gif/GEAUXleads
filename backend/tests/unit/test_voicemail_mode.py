@@ -25,7 +25,7 @@ def env(monkeypatch):
     monkeypatch.setenv("MISSED_CALL_NOTIFY_NUMBER", "+15045559999")
     monkeypatch.setenv("MISSED_CALL_WEBHOOK_URL", ORIGIN + "/api/twilio/voice/missed-call")
     monkeypatch.setenv("AIRTABLE_ENABLED", "false")
-    monkeypatch.delenv("PHONE_MODE", raising=False)
+    monkeypatch.setenv("PHONE_MODE", "voicemail")
     monkeypatch.delenv("PHONE_RECORD_CALLS", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("MISSED_CALL_TWIML_MODE", raising=False)
@@ -37,7 +37,7 @@ def env(monkeypatch):
     sec.reset_state()
 
 
-def test_default_is_voicemail_greeting_then_beep_no_gather(env):
+def test_voicemail_mode_greeting_then_beep_no_gather(env):
     assert sec.phone_mode() == "voicemail"
     root = ElementTree.fromstring(mcs.twiml_response())
     kids = list(root)
