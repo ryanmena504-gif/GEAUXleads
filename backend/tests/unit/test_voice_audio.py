@@ -30,6 +30,8 @@ def env(monkeypatch):
     monkeypatch.delenv("PUBLIC_BACKEND_URL", raising=False)
     monkeypatch.delenv("MISSED_CALL_GREETING", raising=False)
     monkeypatch.delenv("MISSED_CALL_TWIML_MODE", raising=False)
+    monkeypatch.setenv("PHONE_MODE", "secretary")
+    monkeypatch.setenv("PHONE_RECORD_CALLS", "off")
     voice_audio.reset()
     sec.reset_state()
     calls = []
