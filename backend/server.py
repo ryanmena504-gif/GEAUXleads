@@ -3160,7 +3160,11 @@ async def twilio_missed_call_status():
     if isinstance(out, dict):
         lines = secretary.fixed_lines()
         out["voice_audio"] = voice_audio.status(lines)
-        out["voice_audio"]["greeting_url"] = voice_audio.audio_url(lines[0])
+        mode = secretary.phone_mode()
+        out["phone_mode"] = mode
+        out["record_calls"] = secretary.record_calls()
+        greeting = lines[0] if mode == "voicemail" else lines[1]
+        out["voice_audio"]["greeting_url"] = voice_audio.audio_url(greeting)
     return out
 
 

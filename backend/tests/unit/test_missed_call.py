@@ -34,6 +34,8 @@ def env(monkeypatch):
     monkeypatch.setenv("MISSED_CALL_NOTIFY_NUMBER", "+15045559999")
     monkeypatch.setenv("MISSED_CALL_WEBHOOK_URL", URL)
     monkeypatch.delenv("MISSED_CALL_TWIML_MODE", raising=False)
+    monkeypatch.setenv("PHONE_MODE", "secretary")
+    monkeypatch.setenv("PHONE_RECORD_CALLS", "off")
     monkeypatch.delenv("MISSED_CALL_RESEARCH_DAILY_CAP", raising=False)
     monkeypatch.delenv("MISSED_CALL_GREETING", raising=False)
     monkeypatch.delenv("MISSED_CALL_VOICE", raising=False)

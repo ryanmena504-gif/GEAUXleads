@@ -44,6 +44,8 @@ def env(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("TWILIO_MESSAGING_SERVICE_SID", raising=False)
     monkeypatch.delenv("MISSED_CALL_TWIML_MODE", raising=False)
+    monkeypatch.setenv("PHONE_MODE", "secretary")
+    monkeypatch.setenv("PHONE_RECORD_CALLS", "off")
     monkeypatch.delenv("PUBLIC_BACKEND_URL", raising=False)
 
 
