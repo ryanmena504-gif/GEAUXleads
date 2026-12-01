@@ -95,7 +95,8 @@ def test_twiml_listens_at_once_and_reject_still_hangs_up_busy(env, monkeypatch):
     root, gather, say = _opening_say(mcs.twiml_response())
     assert list(root)[0].tag == "Gather"
     assert gather.get("input") == "speech"
-    assert gather.get("speechTimeout") == "auto"
+    assert gather.get("speechTimeout") == "1"
+    assert gather.get("timeout") == "4"
     assert gather.get("bargeIn") == "true"
     assert gather.get("actionOnEmptyResult") == "true"
     assert gather.get("action", "").endswith("/api/twilio/voice/missed-call/turn")

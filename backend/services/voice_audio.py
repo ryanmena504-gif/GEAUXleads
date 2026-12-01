@@ -8,7 +8,9 @@ voice) on the OPENAI_API_KEY the app already has, kept in memory, and
 served as MP3 from GET /api/twilio/voice/audio/<key>.mp3 for <Play>.
 
 Dynamic AI replies are rendered on the fly only when that finishes inside
-a short budget (PHONE_TTS_REPLY_TIMEOUT, default 1.2 s). If it is slower,
+a short budget (PHONE_TTS_REPLY_TIMEOUT, default 0 = off: the Dec 1
+recorded test showed OpenAI TTS never finished inside 1.2 s, so it only
+added dead air before the <Say> fallback). If it is slower,
 the key is missing, or anything fails, the TwiML falls back to <Say> with
 the MISSED_CALL_VOICE voice. A call never waits on this module.
 
@@ -17,7 +19,7 @@ Settings (all optional):
     PHONE_TTS_MODEL       default gpt-4o-mini-tts
     PHONE_TTS_VOICE       default marin
     PHONE_TTS_STYLE       delivery instructions for the voice
-    PHONE_TTS_REPLY_TIMEOUT  seconds to wait for a dynamic reply, 0-3
+    PHONE_TTS_REPLY_TIMEOUT  seconds to wait for a dynamic reply, 0-3 (default 0)
 
 Cost: fixed lines are rendered once per deploy (a few hundred characters).
 A <Play> of cached audio has no Twilio TTS charge.
@@ -75,9 +77,9 @@ def _settings() -> tuple:
 
 def reply_timeout() -> float:
     try:
-        value = float(_env("PHONE_TTS_REPLY_TIMEOUT", "1.2"))
+        value = float(_env("PHONE_TTS_REPLY_TIMEOUT", "0"))
     except ValueError:
-        return 1.2
+        return 0.0
     return max(0.0, min(value, 3.0))
 
 

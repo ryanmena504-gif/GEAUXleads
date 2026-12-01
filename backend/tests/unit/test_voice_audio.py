@@ -26,6 +26,7 @@ def env(monkeypatch):
     monkeypatch.setenv("AIRTABLE_ENABLED", "false")
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.delenv("PHONE_TTS", raising=False)
+    monkeypatch.delenv("PHONE_TTS_REPLY_TIMEOUT", raising=False)
     monkeypatch.delenv("PUBLIC_BACKEND_URL", raising=False)
     monkeypatch.delenv("MISSED_CALL_GREETING", raising=False)
     monkeypatch.delenv("MISSED_CALL_TWIML_MODE", raising=False)
@@ -66,7 +67,21 @@ def test_prerendered_greeting_plays_inside_the_gather(env):
     assert root.find("Record") is not None
 
 
-def test_turn_renders_reply_in_same_voice_when_fast(env):
+def test_turn_reply_uses_say_by_default_no_tts_wait(env):
+    async def model(session):
+        return {"say": "Hey Jane, what part of town is the shower in?", "next": "ask"}
+
+    params = {"CallSid": "CA-def", "From": "+15045550142",
+              "SpeechResult": "Hi this is Jane, I need a shower redone"}
+    twiml, _ = asyncio.run(sec.handle_turn(params, ask=model))
+    gather = ElementTree.fromstring(twiml).find("Gather")
+    assert gather.find("Say") is not None and gather.find("Play") is None
+    assert env == []
+
+
+def test_turn_renders_reply_in_same_voice_when_fast(env, monkeypatch):
+    monkeypatch.setenv("PHONE_TTS_REPLY_TIMEOUT", "1.2")
+
     async def model(session):
         return {"say": "Hey Jane, what part of town is the shower in?", "next": "ask"}
 

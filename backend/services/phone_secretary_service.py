@@ -52,7 +52,13 @@ from services.missed_call_service import (
 log = logging.getLogger("bloodhound.phone_secretary")
 
 MODEL = "gpt-4o-mini"
-MODEL_TIMEOUT_SECONDS = 3.2
+MODEL_TIMEOUT_SECONDS = 2.6
+# Seconds of silence that end the caller's sentence. "auto" measured 2-4 s of
+# dead air on real calls (Dec 1 recorded test: ~7.5 s from caller stopping to
+# her reply). 1 s keeps it conversational; override with PHONE_SPEECH_TIMEOUT.
+DEFAULT_SPEECH_TIMEOUT = "1"
+# Seconds to wait for the caller to START talking before the voicemail prompt.
+DEFAULT_GATHER_TIMEOUT = "4"
 MAX_USER_TURNS = 4
 CONFIRM_COOLDOWN = timedelta(hours=24)
 # Live single-select option. The trailing space is part of the choice name.
@@ -310,12 +316,23 @@ def _response(inner: str) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?><Response>' + inner + "</Response>"
 
 
+def _seconds_setting(name: str, default: str) -> str:
+    raw = (os.environ.get(name) or default).strip()
+    if raw == "auto" or (raw.isdigit() and 1 <= int(raw) <= 10):
+        return raw
+    return default
+
+
 def _gather(text: str, action: str) -> str:
+    speech_timeout = _seconds_setting("PHONE_SPEECH_TIMEOUT", DEFAULT_SPEECH_TIMEOUT)
+    wait = _seconds_setting("PHONE_GATHER_TIMEOUT", DEFAULT_GATHER_TIMEOUT)
+    if wait == "auto":
+        wait = DEFAULT_GATHER_TIMEOUT
     return (
         "<Gather "
-        'input="speech" speechTimeout="auto" speechModel="phone_call" '
+        f'input="speech" speechTimeout="{speech_timeout}" speechModel="phone_call" '
         'language="en-US" bargeIn="true" actionOnEmptyResult="true" '
-        'timeout="5" method="POST" '
+        f'timeout="{wait}" method="POST" '
         f'action="{_attr(action)}" hints="{_attr(_HINTS)}">'
         f"{_say(text)}</Gather>"
     )
@@ -542,6 +559,20 @@ async def ask_model(session: CallSession) -> Optional[Dict[str, Any]]:
         return None
 
 
+_CLIENTS: Dict[Tuple[str, int], Any] = {}
+
+
+def _chat_client(api_key: str, factory: Any) -> Any:
+    """Reuse one client so each turn skips a fresh TLS handshake."""
+    key = (api_key, id(factory))
+    client = _CLIENTS.get(key)
+    if client is None:
+        client = factory(api_key=api_key, max_retries=0, timeout=3.0)
+        _CLIENTS.clear()
+        _CLIENTS[key] = client
+    return client
+
+
 async def _complete(session: CallSession, api_key: str) -> Optional[Dict[str, Any]]:
     import json
 
@@ -556,12 +587,12 @@ async def _complete(session: CallSession, api_key: str) -> Optional[Dict[str, An
         f"area={session.area or '?'}; callback={session.callback_time or '?'}; "
         f"turn={session.user_turns}"
     )
-    client = AsyncOpenAI(api_key=api_key, max_retries=0, timeout=3.0)
+    client = _chat_client(api_key, AsyncOpenAI)
     model = (os.environ.get("PHONE_SECRETARY_MODEL") or MODEL).strip() or MODEL
     resp = await client.chat.completions.create(
         model=model,
         response_format={"type": "json_object"},
-        max_tokens=180,
+        max_tokens=150,
         temperature=0.4,
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
