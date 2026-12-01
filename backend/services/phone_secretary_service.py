@@ -94,6 +94,19 @@ _GOT_IT_LINE = "I've got it. Ryan will call you back soon."
 _ASK_LINE = "What's your name, and what do you need done?"
 _AREA_LINE = "What part of town is the job in, and when's a good time for Ryan to call you back?"
 _REST_LINE = "No problem. Leave the rest after the beep, and Ryan will call you back."
+# Voicemail mode (PHONE_MODE=voicemail, the default since Dec 1): no AI
+# conversation. Call data showed 1 in 11 real callers would talk to an
+# assistant; most hang up within ~8 s. So: short greeting, beep, record,
+# instant text-back. PHONE_MODE=secretary turns the AI conversation back on.
+_VM_GREETING = (
+    "You've reached The Shirtless Handyman. Ryan's on a job. "
+    "Leave your name and what you need after the beep, "
+    "or just hang up and we'll text you right now."
+)
+_VM_CALLER_TEXT = (
+    "Hey, it's The Shirtless Handyman. Sorry I missed you, I'm on a job. "
+    "Text me what you need, plus photos if you can, and I'll get right back to you."
+)
 _EMPTY_SAY = {"", "unknown", "n/a", "none", "null"}
 
 _VOICEMAIL = re.compile(
@@ -202,6 +215,7 @@ class CallSession:
         self.duration = ""
         self.told_ryan_no_message = False
         self.forwarded_from = ""
+        self.call_recording_url = ""
 
     def transcript(self) -> str:
         lines = []
@@ -281,10 +295,21 @@ def get_session(call_sid: str) -> Optional[CallSession]:
 
 
 # ---------------------------------------------------------------- TwiML
+def phone_mode() -> str:
+    """"voicemail" (default) or "secretary" (AI conversation)."""
+    raw = (os.environ.get("PHONE_MODE") or "voicemail").strip().lower()
+    return "secretary" if raw == "secretary" else "voicemail"
+
+
+def record_calls() -> bool:
+    """Record every forwarded call from answer. PHONE_RECORD_CALLS=off stops it."""
+    return (os.environ.get("PHONE_RECORD_CALLS") or "on").strip().lower() not in {"off", "false", "0", "no"}
+
+
 def fixed_lines() -> List[str]:
     """Every line the secretary can say word for word. Rendered at startup."""
     return [
-        opening_greeting(), _RECORD_LINE, _THANKS_LINE, _GOODBYE_LINE, _GOT_IT_LINE,
+        _VM_GREETING, opening_greeting(), _RECORD_LINE, _THANKS_LINE, _GOODBYE_LINE, _GOT_IT_LINE,
         _ASK_LINE, _AREA_LINE, _REST_LINE, _PRICE_LINE, _LICENSE_LINE,
     ]
 
@@ -347,8 +372,17 @@ def _record(action: str) -> str:
     )
 
 
+def voicemail_twiml() -> str:
+    """Voicemail mode: greeting, beep, record. No Gather, no AI."""
+    inner = _say(_VM_GREETING) + _record(secretary_url("recording"))
+    inner += _say(_THANKS_LINE) + "<Hangup/>"
+    return _response(inner)
+
+
 def opening_twiml() -> str:
     """First thing the caller hears. They can talk over it. Silence still records."""
+    if phone_mode() == "voicemail":
+        return voicemail_twiml()
     inner = _gather(opening_greeting(), secretary_url("turn"))
     inner += _say(_RECORD_LINE)
     inner += _record(secretary_url("recording"))
@@ -741,6 +775,8 @@ def _confirmation_on_lead(lead: Dict[str, Any], now: datetime) -> bool:
 
 
 def caller_body(session: CallSession) -> str:
+    if phone_mode() == "voicemail":
+        return _VM_CALLER_TEXT
     if session.left_details():
         project = f" about the {session.project}" if session.project else ""
         return (
@@ -760,6 +796,8 @@ def ryan_detail(session: CallSession) -> str:
         line = "Hung up before speaking"
         if session.duration:
             line += f" ({session.duration}s)"
+        if session.call_recording_url:
+            line += "\nCall rec: " + session.call_recording_url
         return line
     parts: List[str] = []
     bits = [bit for bit in (session.name, session.project, session.area) if bit]
@@ -772,6 +810,8 @@ def ryan_detail(session: CallSession) -> str:
         parts.append(transcript[:180])
     if session.recording_url:
         parts.append("Rec: " + session.recording_url)
+    elif session.call_recording_url:
+        parts.append("Call rec: " + session.call_recording_url)
     if session.duration:
         parts.append(session.duration + "s")
     return "\n".join(parts)
@@ -815,6 +855,44 @@ def arm_status_callback(call_sid: str) -> None:
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("Could not set call status callback: %s", type(exc).__name__)
+    if record_calls():
+        start_call_recording(sid)
+
+
+def start_call_recording(call_sid: str, attempts: int = 4, pause: float = 0.6) -> str:
+    """Record the whole call from answer so even a 3-second hangup is kept.
+
+    Runs in the background right after the opening TwiML goes back, when the
+    call may still be ringing, so it retries a few times. Never raises.
+    """
+    import time
+
+    sid = re.sub(r"[^A-Za-z0-9]", "", call_sid or "")[:40]
+    if not sid:
+        return ""
+    try:
+        from services.outbound_contact import twilio_client
+        client = twilio_client()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Call recording skipped: %s", type(exc).__name__)
+        return ""
+    for attempt in range(attempts):
+        try:
+            rec = client.calls(sid).recordings.create(recording_channels="mono")
+        except Exception as exc:  # noqa: BLE001 - usually "not in progress yet"
+            if attempt + 1 < attempts:
+                time.sleep(pause)
+                continue
+            log.warning("Could not start call recording: %s", type(exc).__name__)
+            return ""
+        account = getattr(rec, "account_sid", "") or os.environ.get("TWILIO_ACCOUNT_SID", "")
+        rec_sid = getattr(rec, "sid", "") or ""
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{account}/Recordings/{rec_sid}" if rec_sid else ""
+        session = get_session(call_sid) or get_session(sid)
+        if session is not None and url:
+            session.call_recording_url = url
+        return url
+    return ""
 
 
 # ---------------------------------------------------------------- the lead
@@ -835,6 +913,8 @@ def _note(session: CallSession, when: datetime) -> str:
         lines.append(f"Duration: {session.duration}s")
     if session.recording_url:
         lines.append(f"Recording: {session.recording_url}")
+    if session.call_recording_url:
+        lines.append(f"Call recording: {session.call_recording_url}")
     transcript = session.transcript()
     if transcript:
         lines.append("Transcript:")
