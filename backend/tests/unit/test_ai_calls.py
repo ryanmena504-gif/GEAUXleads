@@ -166,7 +166,7 @@ def test_quote_counter_floor_and_close(env):
         out = []
         lines = [
             "What's it going to cost?",
-            "That's way too high. Can you do two thousand?",
+            "That's way too high. Can you do twelve hundred?",
             "Still too much. What's the lowest you can go?",
             "Come on, eighteen hundred is all I've got.",
             "Okay, deal.",
@@ -200,6 +200,8 @@ def test_customer_offer_inside_range_is_taken(env):
 
     async def go():
         await ai.reply(session, ask=scripted({"action": "quote", "job_type": "full_bath"}), now=NOW)
+        session.turns.append({"role": "user", "text": "Can you do 3,420?"})
+        session.user_turns += 1
         return await ai.reply(session, ask=scripted({"action": "counter", "customer_offer": "3,420"}), now=NOW)
 
     say, _ = run(go())
@@ -394,3 +396,65 @@ def test_wants_ryan_does_not_ask_to_schedule(env):
     assert nxt == "end" and "Ryan call you himself" in say
     assert "schedule" not in say.lower()
     assert session.outcome == "wants Ryan"
+
+
+def test_invented_offer_is_ignored_and_lowest_goes_to_floor(env):
+    """The model cannot close at a number the customer never said."""
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.slots = ai.candidate_slots(NOW, None)
+
+    async def go():
+        session.turns.append({"role": "user", "text": "What's it going to cost?"})
+        session.user_turns = 1
+        await ai.reply(session, ask=scripted({"action": "quote", "job_type": "tub_to_shower"}), now=NOW)
+        session.turns.append({"role": "user", "text": "That's way too high. Can you do twelve hundred?"})
+        session.user_turns += 1
+        mid, _ = await ai.reply(
+            session, ask=scripted({"action": "counter", "customer_offer": 2000}), now=NOW
+        )
+        session.turns.append({"role": "user", "text": "Still too much. What's the lowest you can go?"})
+        session.user_turns += 1
+        low, _ = await ai.reply(
+            session, ask=scripted({"action": "counter", "customer_offer": 2500, "say": "I can do $2,500."}), now=NOW
+        )
+        return mid, low
+
+    mid, low = run(go())
+    assert session.agreed_price is None
+    assert "$2,500" in mid and "1,200" not in mid
+    # 2500 was invented on "what's the lowest?" and must not become the close
+    assert session.last_offer == 2000
+    assert "best Ryan can do" in low and "$2,000" in low
+    assert "Perfect, so that's $2,500" not in low
+
+
+def test_lets_do_it_closes_at_the_quoted_price(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.slots = ai.candidate_slots(NOW, None)
+
+    async def go():
+        session.turns.append({"role": "user", "text": "It's a standard tub to shower conversion."})
+        session.user_turns = 1
+        first, _ = await ai.reply(
+            session, ask=scripted({"action": "quote", "job_type": "tub_to_shower"}), now=NOW
+        )
+        session.turns.append({"role": "user", "text": "Okay, that's in the ballpark. Let's do it."})
+        session.user_turns += 1
+        close, _ = await ai.reply(
+            session, ask=scripted({"action": "visit", "say": "Ryan will need to come by for a walkthrough."}), now=NOW
+        )
+        return first, close
+
+    first, close = run(go())
+    assert session.outcome == "closed"
+    assert session.agreed_price == session.last_offer
+    assert session.agreed_price and "$" + format(session.agreed_price, ",") in close
+    assert "walkthrough" in close.lower()
+
+
+def test_spoken_amounts_ignore_square_feet_and_parse_thousands(env):
+    assert 250 not in ai.spoken_amounts("It's about 250 square feet, open and pretty much a rectangle.")
+    assert ai.spoken_amounts("Can you do two thousand?") == [2000.0]
+    assert ai.spoken_amounts("Three thousand is all I've got.") == [3000.0]
+    assert ai.spoken_offer("What's the lowest you can go?", 4800) is None
+    assert ai.spoken_offer("Can you do forty eight hundred?", 4800) == 4800.0
