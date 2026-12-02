@@ -475,7 +475,7 @@ def test_walkthrough_only_text_has_no_deposit(env):
     session.outcome = "walkthrough booked"
     session.visit_slot = "tomorrow at 9 a.m."
     session.job_type = "tub_to_shower"
-    body = ai.customer_text(session, "https://square.link/u/EXAMPLE", 625)
+    body = ai.customer_text(session, None, 625)
     assert body and "walkthrough" in body.lower()
     assert "deposit" not in body.lower()
     assert "lock in" not in body.lower()
@@ -489,3 +489,34 @@ def test_deposit_sentence_wording(env):
         "and the remaining 75% ($3,000) when it's done"
     )
     assert "lock in" not in line
+
+
+def test_real_close_without_square_has_no_fake_link(env):
+    """A real close with Square unset never texts a placeholder link."""
+    svc = Journal([INBOUND_LEAD])
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    session.visit_slot = "Thursday at 1 p.m."
+    sent = {}
+    run(ai.finalize(
+        session, {"CallStatus": "completed"}, svc=svc, now=NOW,
+        send_ryan=lambda body: sent.setdefault("ryan", body) or "SMryan",
+        send_customer=lambda to, body: sent.setdefault("customer", body) or "SMcust",
+        create_job=lambda s, when: "recJOB",
+    ))
+    body = sent["customer"]
+    assert "Ryan will send the deposit invoice" in body
+    assert "square.link" not in body.lower()
+    assert "example" not in body.lower()
+    assert "http" not in body.lower()
+    assert "No Square link set - Ryan will send the deposit invoice" in sent["ryan"]
+
+
+def test_placeholder_deposit_url_is_dropped(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    body = ai.customer_text(session, "https://square.link/u/EXAMPLE", 625)
+    assert "Ryan will send the deposit invoice" in body
+    assert "square.link" not in body and "EXAMPLE" not in body
+    assert ai._real_deposit_link("https://square.link/u/EXAMPLE") is None
+    assert ai._real_deposit_link("https://squareup.com/u/realpay") == "https://squareup.com/u/realpay"
