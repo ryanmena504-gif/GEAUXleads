@@ -743,7 +743,7 @@ def test_stream_reads_to_the_end_when_the_model_must_speak(env, monkeypatch):
     monkeypatch.setattr(ai, "_client_for", lambda key: _fake_client(stream))
     decision = run(ai._complete(ai.AICall(INBOUND_LEAD, "+15045550142"), "sk-test"))
     assert decision == {"action": "ask", "say": "Ha, got it. What is the project?"}
-    assert not stream.closed
+    assert stream.consumed == 2  # read to the end before answering
 
 
 def test_stream_with_broken_json_raises_so_the_turn_retries(env, monkeypatch):

@@ -41,6 +41,20 @@ when a verified Cash App or Venmo link is set, that they can also send
 the start-of-job deposit there and should note their name and address
 with the payment. Placeholder payment links are never sent.
 
+## Voice engine: ConversationRelay (default) or classic Gather
+
+Settings > AI call voice & pause > Voice engine (`ai_call_voice_engine`: `relay` or `classic`, default `relay`). Read when a call is placed, so a change applies to the next call.
+
+- **ConversationRelay** (`relay`): the answer TwiML is `<Connect><ConversationRelay>`. Twilio does speech-to-text (Deepgram Flux), end-of-turn detection, interruptions and the voice (ElevenLabs `21m00Tcm4TlvDq8ikWAM-v4_turbo`, "Rachel"). The greeting is `welcomeGreeting`, so it plays as soon as the call connects. The app gets the caller's words over the websocket `/api/twilio/voice/ai-call/relay` and streams the reply back as text, sentence by sentence.
+  - Same brain and guardrails as classic (`services/relay_call.py` calls `decide()`): prices, deposits, the licensing line and the AI line come from code. The model's own sentences are streamed only on plain "ask" turns, and any sentence with a dollar figure, a licensing slip or an identity slip is never sent.
+  - Silence for 8 s after the assistant finishes: the "not a good time" line, then the call ends.
+  - If ConversationRelay fails to start (for example the AI/ML addendum is not accepted, or a voice is rejected), the `<Connect action>` callback `/api/twilio/voice/ai-call/relay-done` puts the same call on the classic path.
+  - Each turn logs `AI relay turn timing: turn= stt_final_ms= first_token_ms= first_text_ms= first_audio_ms= speech_end_to_audio_ms=`, measured from Twilio's `clientSpeaking off` / prompt / `agentSpeaking on` events.
+  - Kill switch: env `AI_CALLS_RELAY=off` forces classic for every call. Optional env: `AI_CALL_RELAY_VOICE` (ElevenLabs `voiceId-model`), `AI_CALL_RELAY_STT_MODEL` (Deepgram model, default `flux`).
+  - One-time Twilio console step: Voice > Settings > Privacy & Security (or General), accept the "Predictive and Generative AI/ML Features Addendum".
+  - Cost: Twilio lists ConversationRelay at $0.07/min, on top of normal voice minutes.
+- **Classic** (`classic`): `<Gather input="speech">` turns with the pause setting below.
+
 ## Guardrails (in code)
 
 - Only leads with an inbound call/text, a reply, or a consent flag. Never a

@@ -331,7 +331,9 @@ class AICall:
         self.last_model_ms = 0
         self.pending: Optional["asyncio.Future"] = None  # model reply running behind a filler
         self.filler = ""
-        self.speech_wait = "auto"  # Gather speechTimeout for this call, from Settings
+        self.speech_wait = "auto"
+        self.engine = "classic"  # "relay" = ConversationRelay, set when the call is placed
+        self.relay_connected = False  # Gather speechTimeout for this call, from Settings
         self.model_failures = 0  # consecutive turns where the model gave nothing usable
         self.answered_by = ""
         self.finalized = False
@@ -692,12 +694,16 @@ def _parse_decision(raw: str) -> Optional[Dict[str, Any]]:
     return parsed if isinstance(parsed, dict) else None
 
 
-async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
-    client = _client_for(key)
-    types = ", ".join(
+def _model_types(session: AICall) -> str:
+    return ", ".join(
         f"{k} ({(session.book or {}).get('jobs', {}).get(k, {}).get('label', k)})"
         for k in pricing.job_types(session.book)
     ) or "none (no price book: always choose visit instead of quote)"
+
+
+async def _model_deltas(session: AICall, key: str):
+    """Raw JSON text from the model as it streams. The caller closes it when done."""
+    client = _client_for(key)
     stream = await client.chat.completions.create(
         model=_env("AI_CALL_MODEL", MODEL) or MODEL,
         response_format={"type": "json_object"},
@@ -705,25 +711,38 @@ async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
         temperature=0.4,
         stream=True,
         messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT.format(job_types=types)},
+            {"role": "system", "content": _SYSTEM_PROMPT.format(job_types=_model_types(session))},
             {"role": "user", "content": _context(session)},
         ],
     )
+    try:
+        async for chunk in stream:
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            text = getattr(choices[0].delta, "content", None) or ""
+            if text:
+                yield text
+    finally:
+        closer = getattr(stream, "close", None)
+        if closer is not None:
+            try:
+                await closer()
+            except Exception:  # noqa: BLE001 - nothing left to read
+                pass
+
+
+async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
     buf = ""
-    async for chunk in stream:
-        choices = getattr(chunk, "choices", None)
-        if not choices:
-            continue
-        buf += getattr(choices[0].delta, "content", None) or ""
-        early = _early_decision(buf)
-        if early is not None:
-            closer = getattr(stream, "close", None)
-            if closer is not None:
-                try:
-                    await closer()
-                except Exception:  # noqa: BLE001 - the answer is already in hand
-                    pass
-            return early
+    deltas = _model_deltas(session, key)
+    try:
+        async for text in deltas:
+            buf += text
+            early = _early_decision(buf)
+            if early is not None:
+                return early
+    finally:
+        await deltas.aclose()
     return _parse_decision(buf)
 
 
@@ -999,6 +1018,10 @@ def _gather(text: str, session: AICall) -> str:
 def answer_twiml(session: Optional[AICall]) -> str:
     if session is None:
         return _response("<Hangup/>")
+    if getattr(session, "engine", "classic") == "relay":
+        from services import relay_call
+
+        return relay_call.answer_twiml(session)
     line = opening_line(session)
     session.turns.append({"role": "assistant", "text": line})
     return _response(_gather(line, session) + _say(_SILENT_LINE) + "<Hangup/>")
@@ -1150,20 +1173,29 @@ async def reply(session: AICall, ask=None, now: Optional[datetime] = None) -> Tu
 
 
 # ---------------------------------------------------------------- placing the call
-async def current_speech_wait() -> str:
-    """The end-of-speech wait Ryan set in Settings: "auto" or "1".."5". Read once when a
-    call is placed, so a change applies to the next call and no turn waits on Airtable."""
+async def current_call_settings() -> Tuple[str, str]:
+    """(speech wait, voice engine) from Settings, read once when a call is placed so a
+    change applies to the next call and no turn waits on Airtable."""
+    from services.relay_call import ENGINE_CLASSIC, normalize_engine, relay_allowed
     from services.user_settings_service import get_user_settings_service, normalize_speech_wait
 
+    settings: Dict[str, Any] = {}
     try:
         svc = get_user_settings_service()
-        if svc is None:
-            return "auto"
-        settings = await asyncio.wait_for(svc.get(), 2.0)
-        return normalize_speech_wait((settings or {}).get("ai_call_speech_wait"))
+        if svc is not None:
+            settings = await asyncio.wait_for(svc.get(), 2.0) or {}
     except Exception as exc:  # noqa: BLE001 - a slow settings store never blocks a call
-        log.warning("AI call speech wait not read: %s", type(exc).__name__)
-        return "auto"
+        log.warning("AI call settings not read: %s", type(exc).__name__)
+        settings = {}
+    wait = normalize_speech_wait(settings.get("ai_call_speech_wait"))
+    engine = normalize_engine(settings.get("ai_call_voice_engine"))
+    if not relay_allowed():
+        engine = ENGINE_CLASSIC
+    return wait, engine
+
+
+async def current_speech_wait() -> str:
+    return (await current_call_settings())[0]
 
 
 async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -1190,12 +1222,14 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
     if not _env("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is missing, so the assistant can't talk.")
     session = AICall(lead, to, test=test)
-    session.speech_wait = await current_speech_wait()
+    session.speech_wait, session.engine = await current_call_settings()
     busy = await asyncio.to_thread(fetch_busy)
     session.calendar_checked = busy is not None
     session.slots = candidate_slots(now or datetime.now(CHICAGO), busy)
-    # Render the opening before dialing so the first word plays on pickup.
-    await voice_audio.prerender([opening_line(session), *fixed_lines()])
+    if session.engine != "relay":
+        # Classic path: render the opening before dialing so the first word plays on pickup.
+        # ConversationRelay speaks with Twilio's ElevenLabs voice instead.
+        await voice_audio.prerender([opening_line(session), *fixed_lines()])
     _keep(session)
     kwargs = {
         "to": to,
@@ -1225,7 +1259,8 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
         if session.lead_id and not test:
             _recent[session.lead_id] = now or datetime.now(CHICAGO)
     log.info("AI call placed lead=%s test=%s sid=%s", session.lead_id or "-", test, session.sid)
-    return {"ok": True, "call_sid": session.sid, "test": test, "calendar_checked": session.calendar_checked}
+    return {"ok": True, "call_sid": session.sid, "test": test, "calendar_checked": session.calendar_checked,
+            "engine": session.engine}
 
 
 def handle_amd(session: Optional[AICall], params: Dict[str, str]) -> None:
