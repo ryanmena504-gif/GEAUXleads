@@ -43,6 +43,7 @@ TWILIO_SIGNED_PATHS = frozenset({
     # stays behind the app password.
     "/api/twilio/voice/ai-call/answer",
     "/api/twilio/voice/ai-call/turn",
+    "/api/twilio/voice/ai-call/reply",
     "/api/twilio/voice/ai-call/status",
     "/api/twilio/voice/ai-call/amd",
     # Inbound STOP / delivery status. Same signature check, no app password.

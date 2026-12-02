@@ -172,36 +172,33 @@ _ONES = {
     "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
 }
 
-_SYSTEM_PROMPT = """You are on a phone call for Ryan at The Shirtless Handyman in New Orleans. Ryan does microcement showers and floors, tub-to-shower conversions, full bathroom transformations, and Venetian plaster. This person reached out to us first; you are calling them back.
+_SYSTEM_PROMPT = """You are on a phone call for Ryan at The Shirtless Handyman in New Orleans (microcement showers and floors, tub-to-shower conversions, full bathrooms, Venetian plaster). This person contacted us first; you are calling them back.
 
-Who you are: Ryan's assistant. If asked whether you are a robot, AI, or a real person, say clearly that yes, you are Ryan's AI assistant. Never dodge, never imply you are human, and never say you are Ryan.
+You are Ryan's assistant. If asked whether you are a robot, AI, or a real person, say plainly that you are Ryan's AI assistant. Never imply you are human and never say you are Ryan.
 
-Sound like a warm, relaxed person from New Orleans. One or two short sentences per turn. No lists, no speeches. Ask one thing at a time.
+Voice: warm, relaxed, New Orleans. ONE short sentence, two at most, under 25 words. One question at a time. If they interrupt, joke, say it's a test, or are unclear, answer naturally in a few words or ask one short clarifying question, then steer back. Always give a "say".
 
-Your job, in order:
-1. Confirm the project: which job type it is, and roughly how big (square feet, or dimensions like 5 by 8). A standard tub or shower alcove is fine for package jobs.
-2. When you know the job type, choose action "quote". You never say a price yourself. The system says it.
-3. If they push back on price or name their own number, choose action "counter" and put their number (if any) in customer_offer. Only use a number they actually said.
-4. If they agree to the price just quoted (for example "let's do it" or "that works"), choose action "accept", even if they also want a walkthrough.
-5. If the job can't be sized on the phone, it's unusual, they want Ryan to see it first, or the price doesn't work after a counter, choose action "visit" (Ryan comes by for a quick walkthrough).
-6. When they pick one of the walkthrough times offered, choose "book_visit" and put 0 for the first time or 1 for the second in slot.
-
-Off-script or confusing moments: if they interrupt, talk over you, joke around, say this is a test, ask something unrelated, or you can't tell what they mean, answer them naturally in one short sentence, or ask one short clarifying question, then steer back to the project. Always give a spoken "say". Never refuse and never go silent. Stay in character as Ryan's assistant.
+Flow:
+1. Learn the job type and rough size (square feet or dimensions). A standard tub or shower alcove is fine for package jobs.
+2. Once the job type is known, action "quote" (the system says the price).
+3. They push back or name a number: "counter", with their number in customer_offer (only a number they actually said).
+4. They agree to the price just quoted ("let's do it", "that works"): "accept".
+5. Can't be sized, unusual, they want Ryan to see it first, or the price doesn't work after a counter: "visit".
+6. They pick a walkthrough time: "book_visit", slot 0 or 1.
+7. Wants Ryan himself: "human" (say Ryan will call, don't schedule). Not interested: "decline". Stop calling: "optout". Call later: "callback". Done: "goodbye".
 
 Rules:
-- NEVER say any dollar amount, number of dollars, or price. The system handles every number.
-- Licensing or insurance questions: say exactly "Ryan holds a Louisiana business license, and his city license and insurance are in progress right now." Never say licensed and insured.
-- Plumbing by a licensed plumber, glass, fixtures, and haul-off are not included.
-- Ryan does a quick walkthrough before starting to confirm the space; hidden damage is quoted separately.
-- A deposit is only due to start the job and buy materials, with the rest due when the work is done. Never say the deposit locks in a spot or holds a walkthrough. Never ask for a deposit just to book a walkthrough. The system will say any dollar amounts.
-- Only use "counter" when they push back on the price or name a lower number. If they just ask what it costs after a quote, do not counter.
-- If they cannot or will not give a size or photos after you have asked, choose "visit" rather than asking again.
-- If they want Ryan himself, choose "human" and tell them Ryan will call. Do not ask to schedule. If they say not interested, choose "decline". If they say stop calling / don't call, choose "optout". If they want a call later, choose "callback". When the conversation is done, choose "goodbye".
+- NEVER say a dollar amount or price. The system does.
+- Licensing or insurance: say exactly "Ryan holds a Louisiana business license, and his city license and insurance are in progress right now." Never say licensed and insured.
+- Not included: plumbing by a licensed plumber, glass, fixtures, haul-off. Ryan does a quick walkthrough first; hidden damage is quoted separately.
+- A deposit only starts the job and buys materials; the rest is due when the work is done. Never say it holds a spot or a walkthrough, and never ask for one just to book a walkthrough.
+- Use "counter" only on pushback or a lower number. A plain "what does it cost?" after a quote is not a counter.
+- If they can't or won't give a size or photos after you asked, choose "visit".
 
-Job types you may use (job_type): {job_types}
+Job types (job_type): {job_types}
 
-Reply with JSON only:
-{{"say": "one or two spoken sentences", "action": "ask", "job_type": "", "sqft": null, "customer_offer": null, "slot": null}}
+Reply with JSON only, keys in this order, and leave out job_type, sqft, customer_offer and slot when unknown:
+{{"action": "ask", "job_type": "", "sqft": null, "customer_offer": null, "slot": null, "say": "one short spoken sentence"}}
 action is one of: ask, quote, counter, accept, visit, book_visit, callback, human, decline, optout, goodbye.
 """
 
@@ -332,6 +329,8 @@ class AICall:
         self.calendar_checked = False
         self.outcome = "in progress"
         self.last_model_ms = 0
+        self.pending: Optional["asyncio.Future"] = None  # model reply running behind a filler
+        self.filler = ""
         self.speech_wait = "auto"  # Gather speechTimeout for this call, from Settings
         self.model_failures = 0  # consecutive turns where the model gave nothing usable
         self.answered_by = ""
@@ -627,7 +626,7 @@ async def ask_model(session: AICall) -> Optional[Dict[str, Any]]:
 
 def _context(session: AICall) -> str:
     rng = session.range()
-    notes = " ".join(str(session.lead.get("notes") or "").split())[-700:]
+    notes = " ".join(str(session.lead.get("notes") or "").split())[-400:]
     state = [
         f"customer first name: {session.name or 'unknown'}",
         f"project on file: {session.project or 'unknown'}",
@@ -642,7 +641,7 @@ def _context(session: AICall) -> str:
         f"turn: {session.user_turns} of {MAX_TURNS}",
     ]
     history = "\n".join(
-        f"{'Customer' if t['role'] == 'user' else 'Assistant'}: {t['text']}" for t in session.turns[-8:]
+        f"{'Customer' if t['role'] == 'user' else 'Assistant'}: {t['text']}" for t in session.turns[-6:]
     )
     return "State:\n" + "\n".join(state) + f"\n\nLead notes: {notes or 'none'}\n\nCall so far:\n{history}"
 
@@ -664,26 +663,68 @@ def _client_for(key: str):
     return client
 
 
+# For these actions the code speaks its own line and throws the model's "say" away, so the
+# stream is cut as soon as the fields before "say" are in.
+_NO_SAY_ACTIONS = frozenset({"quote", "counter", "accept", "book_visit", "optout"})
+_ACTION_RE = re.compile(r'"action"\s*:\s*"([a-z_]+)"')
+_SAY_KEY_RE = re.compile(r'"say"\s*:')
+
+
+def _early_decision(buf: str) -> Optional[Dict[str, Any]]:
+    """The decision so far, only when the action ignores the model's own words."""
+    say_at = _SAY_KEY_RE.search(buf)
+    if not say_at:
+        return None
+    head = buf[: say_at.start()]
+    action = _ACTION_RE.search(head)
+    if not action or action.group(1) not in _NO_SAY_ACTIONS:
+        return None
+    try:
+        parsed = json.loads(head.rstrip().rstrip(",") + "}")
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_decision(raw: str) -> Optional[Dict[str, Any]]:
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip())
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, dict) else None
+
+
 async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
     client = _client_for(key)
     types = ", ".join(
         f"{k} ({(session.book or {}).get('jobs', {}).get(k, {}).get('label', k)})"
         for k in pricing.job_types(session.book)
     ) or "none (no price book: always choose visit instead of quote)"
-    resp = await client.chat.completions.create(
+    stream = await client.chat.completions.create(
         model=_env("AI_CALL_MODEL", MODEL) or MODEL,
         response_format={"type": "json_object"},
-        max_tokens=120,
+        max_tokens=90,
         temperature=0.4,
+        stream=True,
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT.format(job_types=types)},
             {"role": "user", "content": _context(session)},
         ],
     )
-    raw = (resp.choices[0].message.content or "").strip()
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw)
-    parsed = json.loads(raw)
-    return parsed if isinstance(parsed, dict) else None
+    buf = ""
+    async for chunk in stream:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        buf += getattr(choices[0].delta, "content", None) or ""
+        early = _early_decision(buf)
+        if early is not None:
+            closer = getattr(stream, "close", None)
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:  # noqa: BLE001 - the answer is already in hand
+                    pass
+            return early
+    return _parse_decision(buf)
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -935,6 +976,14 @@ def _say(text: str) -> str:
     return f'<Say language="{_attr(say_language())}" voice="{_attr(say_voice())}">{escape(text)}</Say>'
 
 
+def _say_live(text: str) -> str:
+    """Always Twilio <Say>, the same voice the dynamic replies use, so a filler and the
+    answer after it sound like one speaker."""
+    from services.missed_call_service import say_language, say_voice
+
+    return f'<Say language="{_attr(say_language())}" voice="{_attr(say_voice())}">{escape(text)}</Say>'
+
+
 def _response(inner: str) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?><Response>' + inner + "</Response>"
 
@@ -959,38 +1008,130 @@ def end_twiml(text: str) -> str:
     return _response(_say(text) + "<Hangup/>")
 
 
-async def handle_turn(
-    session: Optional[AICall],
-    speech: str,
-    ask: Optional[Callable[[AICall], Awaitable[Optional[Dict[str, Any]]]]] = None,
-    now: Optional[datetime] = None,
-) -> str:
-    if session is None:
-        return _response("<Hangup/>")
-    when = now or datetime.now(CHICAGO)
-    text = " ".join(str(speech or "").split())
-    if not text:
-        if session.outcome == "in progress":
-            session.outcome = "no response"
-        return end_twiml(_SILENT_LINE)
-    session.user_turns += 1
-    session.turns.append({"role": "user", "text": text[:500]})
+_FILLERS = ("Mm-hm.", "Okay.", "Got it.", "Okay, yeah.")
+_QUESTION_FILLER = "Good question."
+_QUESTION_START = re.compile(
+    r"^(how|what|what's|when|why|where|do|does|did|can|could|are|is|will|would|which|who)\b", re.I
+)
+# A filler would sit badly in front of these: the reply has to lead with the real answer.
+_NO_FILLER = re.compile(
+    r"\b(stop|don'?t call|do not call|remove me|not interested|no thanks|robot|a\.?i\.?|bot|"
+    r"real person|human|licen[sc]\w*|insur\w*|ryan himself|speak to ryan|talk to ryan)\b",
+    re.I,
+)
+
+
+def filler_enabled() -> bool:
+    return _env("AI_CALL_FILLER", "on").lower() not in {"off", "0", "false", "no"}
+
+
+def pick_filler(session: AICall, text: str) -> str:
+    """A short spoken beat to play while the model thinks, or "" when none fits."""
+    if not filler_enabled() or len(text.split()) < 2 or _NO_FILLER.search(text):
+        return ""
+    if session.user_turns >= MAX_TURNS - 1:
+        return ""
+    if _QUESTION_START.search(text):
+        return _QUESTION_FILLER
+    return _FILLERS[session.user_turns % len(_FILLERS)]
+
+
+async def _answer(
+    session: AICall,
+    ask: Optional[Callable[[AICall], Awaitable[Optional[Dict[str, Any]]]]],
+    when: datetime,
+) -> Tuple[str, str]:
+    """The model turn: (what to say, next). Runs inline, or behind a filler."""
     began = time.monotonic()
     say, nxt = await reply(session, ask=ask, now=when)
     model_ms = session.last_model_ms
     mark = time.monotonic()
     await voice_audio.render_within(say)
     render_ms = int((time.monotonic() - mark) * 1000)
-    # Server-side share of the pause. The rest is Twilio finishing speech-to-text after
-    # the caller stops (speech_wait) and Twilio fetching or speaking the reply.
+    # Server-side share of the pause. The rest is Twilio finishing speech-to-text after the
+    # caller stops (speech_wait) and Twilio fetching or speaking the reply.
     log.info(
-        "AI call turn timing: turn=%s wait=%s model_ms=%s tts_ms=%s server_ms=%s ok=%s",
-        session.user_turns, session.speech_wait, model_ms, render_ms,
+        "AI call turn timing: turn=%s wait=%s filler=%s model_ms=%s tts_ms=%s server_ms=%s ok=%s",
+        session.user_turns, session.speech_wait, "yes" if session.filler else "no", model_ms, render_ms,
         int((time.monotonic() - began) * 1000), session.model_failures == 0,
     )
+    return say, nxt
+
+
+def _turn_twiml(session: AICall, say: str, nxt: str) -> str:
     if nxt == "end":
         return end_twiml(say)
     return _response(_gather(say, session) + _say(_SILENT_LINE) + "<Hangup/>")
+
+
+def _hear(session: AICall, speech: str) -> str:
+    text = " ".join(str(speech or "").split())
+    if text:
+        session.user_turns += 1
+        session.turns.append({"role": "user", "text": text[:500]})
+    return text
+
+
+async def handle_turn(
+    session: Optional[AICall],
+    speech: str,
+    ask: Optional[Callable[[AICall], Awaitable[Optional[Dict[str, Any]]]]] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """One whole turn inline: hear, think, answer."""
+    if session is None:
+        return _response("<Hangup/>")
+    when = now or datetime.now(CHICAGO)
+    if not _hear(session, speech):
+        if session.outcome == "in progress":
+            session.outcome = "no response"
+        return end_twiml(_SILENT_LINE)
+    session.filler = ""
+    return _turn_twiml(session, *await _answer(session, ask, when))
+
+
+async def start_turn(
+    session: Optional[AICall],
+    speech: str,
+    ask: Optional[Callable[[AICall], Awaitable[Optional[Dict[str, Any]]]]] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    """Hear the caller and answer at once with a short filler, then redirect to /reply.
+
+    The model starts thinking now, in the background, so by the time the filler has
+    played (and Twilio has followed the redirect) the answer is usually ready. When no
+    filler fits, this is just handle_turn.
+    """
+    if session is None:
+        return _response("<Hangup/>")
+    text = " ".join(str(speech or "").split())
+    filler = pick_filler(session, text) if text else ""
+    if not filler:
+        return await handle_turn(session, speech, ask=ask, now=now)
+    when = now or datetime.now(CHICAGO)
+    _hear(session, text)
+    session.filler = filler
+    session.pending = asyncio.ensure_future(_answer(session, ask, when))
+    return _response(_say_live(filler) + f'<Redirect method="POST">{escape(_url("reply", session))}</Redirect>')
+
+
+async def finish_turn(session: Optional[AICall]) -> str:
+    """The redirect after a filler: the answer the model was already working on."""
+    if session is None:
+        return _response("<Hangup/>")
+    task, session.pending = session.pending, None
+    if task is None:
+        # Twilio asked twice, or the server restarted mid-call. Never leave dead air.
+        return _turn_twiml(session, _REPEAT_LINE, "ask")
+    began = time.monotonic()
+    try:
+        say, nxt = await asyncio.wait_for(asyncio.shield(task), 10.0)
+    except Exception as exc:  # noqa: BLE001 - a real stall: the same polite exit as an outage
+        log.warning("AI call reply not ready: %s", type(exc).__name__)
+        session.outcome = "needs Ryan (assistant error)" if session.outcome == "in progress" else session.outcome
+        return end_twiml(_FALLBACK_LINE)
+    log.info("AI call reply handoff: waited_ms=%s", int((time.monotonic() - began) * 1000))
+    return _turn_twiml(session, say, nxt)
 
 
 async def reply(session: AICall, ask=None, now: Optional[datetime] = None) -> Tuple[str, str]:

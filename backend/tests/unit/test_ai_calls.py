@@ -679,3 +679,175 @@ def test_placeholder_cashapp_url_is_dropped(env, monkeypatch):
     body = ai.customer_text(session, None, 625)
     assert "cash.app" not in body
     assert "Ryan will send the deposit invoice" in body
+
+
+# ---------------------------------------------------------------- latency: stream + filler
+class _Delta:
+    def __init__(self, content):
+        self.content = content
+
+
+class _Choice:
+    def __init__(self, content):
+        self.delta = _Delta(content)
+
+
+class _Chunk:
+    def __init__(self, content):
+        self.choices = [_Choice(content)]
+
+
+class _FakeStream:
+    def __init__(self, pieces):
+        self.pieces = list(pieces)
+        self.consumed = 0
+        self.closed = False
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for piece in self.pieces:
+            self.consumed += 1
+            yield _Chunk(piece)
+
+    async def close(self):
+        self.closed = True
+
+
+def _fake_client(stream):
+    class Completions:
+        async def create(self, **kwargs):
+            assert kwargs["stream"] is True and kwargs["max_tokens"] <= 100
+            return stream
+
+    class Client:
+        chat = type("Chat", (), {"completions": Completions()})()
+
+    return Client()
+
+
+def test_stream_stops_once_the_action_ignores_the_models_words(env, monkeypatch):
+    pieces = ['{"action": "quo', 'te", "job_type": "tub_to_shower", ', '"sqft": null, "say"', ': "Sure, that one', ' is a good fit."}']
+    stream = _FakeStream(pieces)
+    monkeypatch.setattr(ai, "_client_for", lambda key: _fake_client(stream))
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    decision = run(ai._complete(session, "sk-test"))
+    assert decision["action"] == "quote" and decision["job_type"] == "tub_to_shower"
+    assert stream.closed and stream.consumed == 4  # never waited for the spoken sentence
+
+
+def test_stream_reads_to_the_end_when_the_model_must_speak(env, monkeypatch):
+    pieces = ['{"action": "ask", "say": "Ha, ', 'got it. What is the project?"}']
+    stream = _FakeStream(pieces)
+    monkeypatch.setattr(ai, "_client_for", lambda key: _fake_client(stream))
+    decision = run(ai._complete(ai.AICall(INBOUND_LEAD, "+15045550142"), "sk-test"))
+    assert decision == {"action": "ask", "say": "Ha, got it. What is the project?"}
+    assert not stream.closed
+
+
+def test_stream_with_broken_json_raises_so_the_turn_retries(env, monkeypatch):
+    stream = _FakeStream(['{"action": "ask", "sa'])
+    monkeypatch.setattr(ai, "_client_for", lambda key: _fake_client(stream))
+    with pytest.raises(ValueError):
+        run(ai._complete(ai.AICall(INBOUND_LEAD, "+15045550142"), "sk-test"))
+
+
+def test_prompt_is_short_and_keeps_the_guardrails(env):
+    low = ai._SYSTEM_PROMPT.lower()
+    assert len(ai._SYSTEM_PROMPT.split()) < 480
+    for must in ("never say a dollar amount", "louisiana business license", "ai assistant",
+                 "never imply you are human", "never say licensed and insured"):
+        assert must in low
+
+
+def test_filler_plays_at_once_and_the_model_runs_behind_it(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    started = {"n": 0}
+
+    async def go():
+        gate = asyncio.Event()
+
+        async def ask(_s):
+            started["n"] += 1
+            await gate.wait()
+            return {"action": "ask", "say": "Tell me about the tub."}
+
+        xml = await ai.start_turn(session, "I want to turn my tub into a shower", ask=ask, now=NOW)
+        await asyncio.sleep(0)
+        assert started["n"] == 1  # the model call began before the filler even finished
+        root = ElementTree.fromstring(xml)
+        assert root.find("Gather") is None
+        assert root.find("Say") is not None and root.find("Redirect") is not None
+        assert "ai-call/reply" in root.find("Redirect").text and "t=" + session.token in root.find("Redirect").text
+        gate.set()
+        return await ai.finish_turn(session)
+
+    out = run(go())
+    root = ElementTree.fromstring(out)
+    assert root.find("Gather") is not None and "tub" in "".join(root.find("Gather").itertext())
+    assert session.pending is None and session.filler
+
+
+def test_question_gets_a_question_filler_and_rotation_avoids_repeats(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    assert ai.pick_filler(session, "how long does it take") == "Good question."
+    seen = set()
+    for turn in range(4):
+        session.user_turns = turn
+        seen.add(ai.pick_filler(session, "yeah it is a standard tub"))
+    assert len(seen) == 4
+
+
+@pytest.mark.parametrize("text", [
+    "stop calling me", "are you a robot", "is this an AI", "I want to talk to Ryan himself",
+    "are you licensed", "yes", "",
+])
+def test_no_filler_when_it_would_sound_wrong(env, text):
+    assert ai.pick_filler(ai.AICall(INBOUND_LEAD, "+15045550142"), text) == ""
+
+
+def test_no_filler_means_the_answer_comes_back_inline(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = run(ai.start_turn(session, "stop calling me", ask=scripted({"action": "optout"}), now=NOW))
+    root = ElementTree.fromstring(xml)
+    assert root.find("Redirect") is None and session.outcome == "opted out"
+
+
+def test_filler_can_be_switched_off(env, monkeypatch):
+    monkeypatch.setenv("AI_CALL_FILLER", "off")
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = run(ai.start_turn(session, "I want a new shower", ask=scripted({"action": "ask", "say": "Which one?"}), now=NOW))
+    assert ElementTree.fromstring(xml).find("Redirect") is None
+
+
+def test_reply_without_a_pending_turn_never_leaves_dead_air(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    root = ElementTree.fromstring(run(ai.finish_turn(session)))
+    assert root.find("Gather") is not None and "one more time" in "".join(root.find("Gather").itertext())
+
+
+def test_stalled_reply_ends_politely(env, monkeypatch):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def go():
+        async def never():
+            await asyncio.sleep(60)
+
+        session.pending = asyncio.ensure_future(never())
+        monkeypatch.setattr(asyncio, "wait_for", _fast_timeout)
+        try:
+            return await ai.finish_turn(session)
+        finally:
+            session.pending and session.pending.cancel()
+
+    async def _fast_timeout(aw, timeout):
+        raise asyncio.TimeoutError()
+
+    xml = run(go())
+    assert "trouble" in xml and session.outcome.startswith("needs Ryan")
+
+
+def test_reply_route_is_signed_not_password_gated():
+    from services.access_control import is_twilio_signed_path
+    assert is_twilio_signed_path("/api/twilio/voice/ai-call/reply")
