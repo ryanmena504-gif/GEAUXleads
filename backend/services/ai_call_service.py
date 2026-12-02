@@ -188,6 +188,7 @@ Rules:
 - Licensing or insurance questions: say exactly "Ryan holds a Louisiana business license, and his city license and insurance are in progress right now." Never say licensed and insured.
 - Plumbing by a licensed plumber, glass, fixtures, and haul-off are not included.
 - Ryan does a quick walkthrough before starting to confirm the space; hidden damage is quoted separately.
+- A deposit is only due to start the job and buy materials, with the rest due when the work is done. Never say the deposit locks in a spot or holds a walkthrough. Never ask for a deposit just to book a walkthrough. The system will say any dollar amounts.
 - Only use "counter" when they push back on the price or name a lower number. If they just ask what it costs after a quote, do not counter.
 - If they cannot or will not give a size or photos after you have asked, choose "visit" rather than asking again.
 - If they want Ryan himself, choose "human" and tell them Ryan will call. Do not ask to schedule. If they say not interested, choose "decline". If they say stop calling / don't call, choose "optout". If they want a call later, choose "callback". When the conversation is done, choose "goodbye".
@@ -542,11 +543,18 @@ def _slot_offer(session: AICall, now: datetime) -> str:
 
 def _close_line(session: AICall, price: int, now: datetime) -> str:
     rng = session.range() or {"label": session.job_type}
-    deposit = pricing.deposit_amount(session.book, price)
-    dep = " and a deposit link to lock in your spot" if deposit else ""
+    terms = pricing.deposit_sentence(session.book, price)
+    if terms:
+        dep = (
+            f" Once he confirms the scope, a {terms}. "
+            "I'll text you the details right after this call. "
+        )
+    else:
+        dep = " I'll text you the details right after this call. "
     return (
         f"Perfect, so that's {money(price)} for the {rng['label']}, not counting {_excl(session)}. "
-        f"Ryan does a quick walkthrough before he starts to confirm everything, and I'll text you the details{dep} right after this call. "
+        f"Ryan does a quick walkthrough before he starts to confirm everything."
+        + dep
         + _slot_offer(session, now)
     )
 
@@ -1053,7 +1061,7 @@ def deposit_link(session: AICall, amount: int) -> Optional[str]:
                 json={
                     "idempotency_key": session.token,
                     "quick_pay": {
-                        "name": f"Deposit - {rng['label']} - {who}"[:255],
+                        "name": f"Start-of-job deposit - {rng['label']} - {who}"[:255],
                         "price_money": {"amount": int(amount) * 100, "currency": "USD"},
                         "location_id": _env("SQUARE_LOCATION_ID"),
                     },
@@ -1080,12 +1088,19 @@ def customer_text(session: AICall, link: Optional[str], deposit: Optional[int]) 
         ]
         if session.visit_slot:
             lines.append(f"Walkthrough: {session.visit_slot}.")
-        if link and deposit:
-            lines.append(f"Deposit {money(deposit)} to lock in your spot: {link}")
+        terms = pricing.deposit_sentence(session.book, session.agreed_price)
+        if terms:
+            line = terms[0].upper() + terms[1:] + "."
+            if link:
+                line += f" Start-of-job deposit: {link}"
+            else:
+                line += " Ryan will send the start-of-job deposit invoice."
+            lines.append(line)
         else:
-            lines.append("Ryan will send the deposit invoice.")
+            lines.append("Ryan will send the deposit invoice to start the job and order materials.")
         return " ".join(lines)
     if session.visit_slot:
+        # Walkthrough-only: never ask for a deposit.
         return f"Thanks! Ryan from The Shirtless Handyman will come by {session.visit_slot} for a quick walkthrough. Text here if you need to change it."
     if session.outcome in {"voicemail", "no answer", "no response"}:
         return ("Hey, it's Ryan's assistant at The Shirtless Handyman following up on your project. "
@@ -1217,10 +1232,14 @@ async def finalize(
     link_line = ""
     if session.outcome == "closed" and session.agreed_price:
         if deposit:
+            terms = pricing.deposit_sentence(session.book, session.agreed_price)
             link = (make_link or deposit_link)(session, deposit)
-            link_line = f"Deposit {money(deposit)} link sent" if link else "Deposit link FAILED - send Square invoice"
+            if link:
+                link_line = (terms + "; link sent") if terms else f"Start-of-job deposit {money(deposit)} link sent"
+            else:
+                link_line = "Start-of-job deposit link FAILED - send Square invoice"
         else:
-            link_line = "Deposit % not set - send Square invoice"
+            link_line = "Deposit % not set - send Square invoice to start the job"
 
     wrote = []
     if session.outcome in {"closed", "walkthrough booked"} and not session.test:

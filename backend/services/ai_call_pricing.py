@@ -158,10 +158,39 @@ def acceptable(rng: Optional[Dict[str, Any]], price: Any) -> bool:
 
 
 def deposit_amount(book: Optional[Dict[str, Any]], price: int) -> Optional[int]:
+    terms = deposit_terms(book, price)
+    return terms["deposit"] if terms else None
+
+
+def deposit_terms(book: Optional[Dict[str, Any]], price: int) -> Optional[Dict[str, Any]]:
+    """Split of the agreed price: start-of-job deposit vs balance due on completion.
+
+    None if deposit_pct is missing or invalid. The deposit is to begin the job
+    and buy materials, never to hold a walkthrough or 'lock in a spot.'
+    """
     pct = _num((book or {}).get("deposit_pct"))
-    if not pct or pct <= 0 or pct > 0.6:
+    total = _num(price)
+    if not pct or pct <= 0 or pct > 0.6 or not total:
         return None
-    return int(round(price * pct))
+    deposit = int(round(total * pct))
+    return {
+        "pct": pct,
+        "deposit": deposit,
+        "balance": int(total) - deposit,
+        "pct_label": f"{int(round(pct * 100))}%",
+        "rest_label": f"{int(round((1 - pct) * 100))}%",
+    }
+
+
+def deposit_sentence(book: Optional[Dict[str, Any]], price: int) -> Optional[str]:
+    """'50% deposit ($X) to start the job and get materials ordered, and the remaining 50% ($X) when it's done.'"""
+    terms = deposit_terms(book, price)
+    if not terms:
+        return None
+    return (
+        f"{terms['pct_label']} deposit (${terms['deposit']:,}) to start the job and get materials ordered, "
+        f"and the remaining {terms['rest_label']} (${terms['balance']:,}) when it's done"
+    )
 
 
 def heating_perk(book: Optional[Dict[str, Any]], job_type: str, sqft: Optional[float]) -> bool:

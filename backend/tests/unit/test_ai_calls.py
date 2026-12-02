@@ -289,7 +289,12 @@ def test_finalize_writes_job_texts_customer_and_ryan(env):
     assert res["outcome"] == "closed" and jobs
     to, body = sent["customer"]
     assert to == "+15045550142" and "$2,500" in body and "square.link/u/test625" in body
+    assert "25% deposit ($625) to start the job and get materials ordered" in body
+    assert "remaining 75% ($1,875) when it's done" in body
+    assert "lock in" not in body.lower() and "spot" not in body.lower()
     assert "CLOSED" in sent["ryan"] and "floor $2,000" in sent["ryan"] and "Jobs row added" in sent["ryan"]
+    assert "start the job and get materials ordered" in sent["ryan"]
+    assert "lock in" not in sent["ryan"].lower()
     assert "calendar NOT checked" in sent["ryan"]
     assert "ai_call" in svc.leads["recAAA"]["activity_log_raw"]
     assert "AI follow-up call" in svc.leads["recAAA"]["notes"]
@@ -450,6 +455,11 @@ def test_lets_do_it_closes_at_the_quoted_price(env):
     assert session.agreed_price == session.last_offer
     assert session.agreed_price and "$" + format(session.agreed_price, ",") in close
     assert "walkthrough" in close.lower()
+    dep = int(round(session.agreed_price * 0.25))
+    bal = session.agreed_price - dep
+    assert f"25% deposit (${dep:,}) to start the job and get materials ordered" in close
+    assert f"remaining 75% (${bal:,}) when it's done" in close
+    assert "lock in" not in close.lower() and "spot" not in close.lower()
 
 
 def test_spoken_amounts_ignore_square_feet_and_parse_thousands(env):
@@ -458,3 +468,24 @@ def test_spoken_amounts_ignore_square_feet_and_parse_thousands(env):
     assert ai.spoken_amounts("Three thousand is all I've got.") == [3000.0]
     assert ai.spoken_offer("What's the lowest you can go?", 4800) is None
     assert ai.spoken_offer("Can you do forty eight hundred?", 4800) == 4800.0
+
+
+def test_walkthrough_only_text_has_no_deposit(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.outcome = "walkthrough booked"
+    session.visit_slot = "tomorrow at 9 a.m."
+    session.job_type = "tub_to_shower"
+    body = ai.customer_text(session, "https://square.link/u/EXAMPLE", 625)
+    assert body and "walkthrough" in body.lower()
+    assert "deposit" not in body.lower()
+    assert "lock in" not in body.lower()
+
+
+def test_deposit_sentence_wording(env):
+    book = pricing.load()
+    line = pricing.deposit_sentence(book, 4000)
+    assert line == (
+        "25% deposit ($1,000) to start the job and get materials ordered, "
+        "and the remaining 75% ($3,000) when it's done"
+    )
+    assert "lock in" not in line
