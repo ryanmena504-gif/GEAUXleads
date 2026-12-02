@@ -142,6 +142,32 @@ _RYAN_WILL_CALL = re.compile(
     r"\b(?:ryan will call|have ryan call|ryan(?:'s)? going to call)\b",
     re.I,
 )
+_LOWEST = re.compile(
+    r"\b(?:lowest|best you can do|bottom (?:dollar|price)|as low as (?:you|it) can)\b",
+    re.I,
+)
+_ACCEPT = re.compile(
+    r"\b(?:"
+    r"let'?s do it|let us do it|"
+    r"sounds good|sounds great|sounds perfect|"
+    r"that works|"
+    r"i(?:'ll| will) take (?:it|that)|"
+    r"we(?:'ll| will) take (?:it|that)|"
+    r"(?:it'?s a )?deal\b|"
+    r"i(?:'m| am) in|"
+    r"in the ballpark|"
+    r"go for it|let'?s go with (?:that|it)|"
+    r"book it"
+    r")\b",
+    re.I,
+)
+_ONES = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+    "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
 
 _SYSTEM_PROMPT = """You are on a phone call for Ryan at The Shirtless Handyman in New Orleans. Ryan does microcement showers and floors, tub-to-shower conversions, full bathroom transformations, and Venetian plaster. This person reached out to us first; you are calling them back.
 
@@ -152,8 +178,8 @@ Sound like a warm, relaxed person from New Orleans. One or two short sentences p
 Your job, in order:
 1. Confirm the project: which job type it is, and roughly how big (square feet, or dimensions like 5 by 8). A standard tub or shower alcove is fine for package jobs.
 2. When you know the job type, choose action "quote". You never say a price yourself. The system says it.
-3. If they push back on price or name their own number, choose action "counter" and put their number (if any) in customer_offer.
-4. If they agree to the price just quoted, choose action "accept".
+3. If they push back on price or name their own number, choose action "counter" and put their number (if any) in customer_offer. Only use a number they actually said.
+4. If they agree to the price just quoted (for example "let's do it" or "that works"), choose action "accept", even if they also want a walkthrough.
 5. If the job can't be sized on the phone, it's unusual, they want Ryan to see it first, or the price doesn't work after a counter, choose action "visit" (Ryan comes by for a quick walkthrough).
 6. When they pick one of the walkthrough times offered, choose "book_visit" and put 0 for the first time or 1 for the second in slot.
 
@@ -625,6 +651,78 @@ def _as_float(value: Any) -> Optional[float]:
     return number if number > 0 else None
 
 
+def _word_value(words: list) -> Optional[int]:
+    total = 0
+    for word in words:
+        if word not in _ONES:
+            return None
+        total += _ONES[word]
+    return total or None
+
+
+def spoken_amounts(text: str) -> list:
+    """Dollar amounts the customer actually said. Sizes like 250 sq ft are ignored."""
+    raw = text or ""
+    cleaned = re.sub(r"\b\d[\d,.]*\s*(?:square\s*feet|sq\.?\s*ft|sqft)\b", " ", raw, flags=re.I)
+    cleaned = re.sub(r"\b(?:five|5)[\s-]*foot\b", " ", cleaned, flags=re.I)
+    found: list = []
+    for match in re.finditer(r"\$?\s*(\d+(?:\.\d+)?)\s*k\b", cleaned, flags=re.I):
+        found.append(float(match.group(1)) * 1000)
+    for match in re.finditer(r"\$\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", cleaned):
+        found.append(float(match.group(1).replace(",", "")))
+    for match in re.finditer(r"\b(\d{1,3}(?:,\d{3})+)(?:\.\d+)?\b", cleaned):
+        found.append(float(match.group(1).replace(",", "")))
+    tokens = re.sub(r"[^a-z\s]", " ", cleaned.lower().replace("-", " ")).split()
+    index = 0
+    while index < len(tokens):
+        parts = []
+        cursor = index
+        while cursor < len(tokens) and tokens[cursor] in _ONES:
+            parts.append(tokens[cursor])
+            cursor += 1
+        if parts and cursor < len(tokens) and tokens[cursor] == "thousand":
+            value = (_word_value(parts) or 0) * 1000
+            cursor += 1
+            more = []
+            tail = cursor
+            while tail < len(tokens) and tokens[tail] in _ONES:
+                more.append(tokens[tail])
+                tail += 1
+            if more and tail < len(tokens) and tokens[tail] == "hundred":
+                value += (_word_value(more) or 0) * 100
+                cursor = tail + 1
+            found.append(float(value))
+            index = cursor
+            continue
+        if parts and cursor < len(tokens) and tokens[cursor] == "hundred":
+            found.append(float((_word_value(parts) or 0) * 100))
+            index = cursor + 1
+            continue
+        index += 1
+    return found
+
+
+def spoken_offer(text: str, claimed: Optional[float]) -> Optional[float]:
+    """The model's customer_offer, but only if the customer actually said that number."""
+    if not claimed:
+        return None
+    claim = int(round(claimed / 50.0) * 50)
+    for amount in spoken_amounts(text):
+        if amount >= 500 and (abs(amount - claimed) < 1 or int(round(amount / 50.0) * 50) == claim):
+            return float(claim)
+    return None
+
+
+def first_acceptable_spoken(text: str, rng: Optional[dict]) -> Optional[int]:
+    if not rng:
+        return None
+    for amount in spoken_amounts(text):
+        price = int(round(amount / 50.0) * 50)
+        if amount >= 500 and pricing.acceptable(rng, price):
+            return price
+    return None
+
+
 def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -> Tuple[str, str]:
     """(what to say, next) where next is "ask" or "end". All prices are set here."""
     if not decision:
@@ -657,6 +755,18 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
     ):
         action = "visit"
 
+    # "Let's do it" after a quote is a close, even if the model asked for a walkthrough instead.
+    if (
+        session.last_offer
+        and session.agreed_price is None
+        and session.range()
+        and pricing.acceptable(session.range(), session.last_offer)
+        and _ACCEPT.search(last)
+        and not any(amount >= 500 and amount < session.last_offer - 1 for amount in spoken_amounts(last))
+        and action not in {"optout", "decline", "human", "callback"}
+    ):
+        action = "accept"
+
     if action in {"quote", "counter", "accept"} and session.agreed_price is None:
         rng = session.range()
         if not rng:
@@ -669,10 +779,14 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
             session.outcome = "closed"
             return _with_ai_admission(session, _close_line(session, session.agreed_price, now)), "ask"
         elif action == "counter" and session.last_offer:
-            offered = _as_float(decision.get("customer_offer"))
+            offered = spoken_offer(last, _as_float(decision.get("customer_offer")))
+            if offered is None:
+                spoken = first_acceptable_spoken(last, rng)
+                offered = float(spoken) if spoken else None
+            # Never close on a number the customer did not say. "What's the lowest?"
+            # goes to the floor, not to a number the model invented.
             if offered and pricing.acceptable(rng, offered):
-                session.agreed_price = int(round(offered / 50.0) * 50)
-                session.agreed_price = max(session.agreed_price, rng["floor"])
+                session.agreed_price = int(offered)
                 session.last_offer = session.agreed_price
                 session.outcome = "closed"
                 return _with_ai_admission(session, _close_line(session, session.agreed_price, now)), "ask"
@@ -682,8 +796,9 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
                     session,
                     f"That price is {money(session.last_offer)} for the {rng['label']}. How does that sound?",
                 ), "ask"
-            if session.last_offer <= rng["floor"]:
+            if session.last_offer <= rng["floor"] or _LOWEST.search(last):
                 session.last_offer = rng["floor"]
+                session.concessions = max(session.concessions, max_steps)
                 return _with_ai_admission(session, _floor_line(session, rng["floor"])), "ask"
             session.concessions = min(session.concessions + 1, max_steps)
             session.last_offer = pricing.offer(rng, session.concessions, max_steps)
