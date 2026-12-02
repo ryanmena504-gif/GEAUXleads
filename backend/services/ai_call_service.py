@@ -1075,7 +1075,20 @@ def deposit_link(session: AICall, amount: int) -> Optional[str]:
         except Exception as exc:  # noqa: BLE001 - never retried; Ryan is told
             log.warning("Square deposit link failed: %s", type(exc).__name__)
     static = _env("SQUARE_DEPOSIT_URL")
-    return static if static.startswith("https://") else None
+    return _real_deposit_link(static)
+
+
+def _real_deposit_link(url: Optional[str]) -> Optional[str]:
+    """Only a real https payment link. Placeholders like square.link/u/EXAMPLE are dropped."""
+    text = " ".join(str(url or "").split())
+    if not text.startswith("https://"):
+        return None
+    low = text.lower()
+    if any(token in low for token in ("/example", "example.com", "placeholder", "yourlink", "TODO")):
+        return None
+    if "square.link" in low and "/u/example" in low:
+        return None
+    return text
 
 
 # ---------------------------------------------------------------- after the call
@@ -1089,15 +1102,16 @@ def customer_text(session: AICall, link: Optional[str], deposit: Optional[int]) 
         if session.visit_slot:
             lines.append(f"Walkthrough: {session.visit_slot}.")
         terms = pricing.deposit_sentence(session.book, session.agreed_price)
+        real_link = _real_deposit_link(link)
         if terms:
             line = terms[0].upper() + terms[1:] + "."
-            if link:
-                line += f" Start-of-job deposit: {link}"
+            if real_link:
+                line += f" Start-of-job deposit: {real_link}"
             else:
-                line += " Ryan will send the start-of-job deposit invoice."
+                line += " Ryan will send the deposit invoice."
             lines.append(line)
         else:
-            lines.append("Ryan will send the deposit invoice to start the job and order materials.")
+            lines.append("Ryan will send the deposit invoice.")
         return " ".join(lines)
     if session.visit_slot:
         # Walkthrough-only: never ask for a deposit.
@@ -1234,12 +1248,15 @@ async def finalize(
         if deposit:
             terms = pricing.deposit_sentence(session.book, session.agreed_price)
             link = (make_link or deposit_link)(session, deposit)
+            link = _real_deposit_link(link)
             if link:
                 link_line = (terms + "; link sent") if terms else f"Start-of-job deposit {money(deposit)} link sent"
+            elif _square_api_ready() or _env("SQUARE_DEPOSIT_URL"):
+                link_line = "Start-of-job deposit link FAILED - send the deposit invoice"
             else:
-                link_line = "Start-of-job deposit link FAILED - send Square invoice"
+                link_line = "No Square link set - Ryan will send the deposit invoice"
         else:
-            link_line = "Deposit % not set - send Square invoice to start the job"
+            link_line = "Deposit % not set - Ryan will send the deposit invoice"
 
     wrote = []
     if session.outcome in {"closed", "walkthrough booked"} and not session.test:
@@ -1307,5 +1324,5 @@ async def simulate(
         "floor": rng["floor"] if rng else None,
         "walkthrough": session.visit_slot,
         "transcript": session.transcript(),
-        "customer_text": customer_text(session, "https://square.link/u/EXAMPLE", pricing.deposit_amount(session.book, session.agreed_price or 0)),
+        "customer_text": customer_text(session, deposit_link(session, session.agreed_price) if session.agreed_price else None, pricing.deposit_amount(session.book, session.agreed_price or 0)),
     }
