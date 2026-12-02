@@ -1,0 +1,323 @@
+"""AI follow-up calls: off by default, inbound-first only, prices only from
+the private book and never below the floor, honest identity/license lines,
+Jobs/Leads/texts after the call. Twilio, OpenAI, Square, Airtable are faked.
+Prices here are placeholders, not Ryan's."""
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime
+from xml.etree import ElementTree
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from services import ai_call_pricing as pricing
+from services import ai_call_service as ai
+from services import voice_audio
+
+NOW = datetime(2026, 12, 1, 10, 0, tzinfo=ZoneInfo("America/Chicago"))  # Tuesday
+ORIGIN = "https://geauxleads.onrender.com"
+BOOK = {
+    "version": "test",
+    "max_concessions": 2,
+    "min_phone_close": 500,
+    "deposit_pct": 0.25,
+    "underfloor_heating_free_max_sqft": 88,
+    "jobs": {
+        "tub_to_shower": {"label": "tub-to-shower conversion", "kind": "package",
+                          "open": 3000, "floor": 2000, "cap_sqft": 100, "over_sqft_floor": 10},
+        "full_bath": {"label": "full bathroom", "kind": "package", "open": 4000, "floor": 3000, "cap_sqft": 200},
+        "microcement_shower": {"label": "microcement shower", "kind": "sqft",
+                               "open_per_sqft": 20, "floor_per_sqft": 15, "min_sqft": 50},
+        "broken": {"kind": "package", "open": 10, "floor": 50},
+    },
+}
+INBOUND_LEAD = {
+    "id": "recAAA",
+    "decision_maker": "Jane Doe",
+    "contact_phone": "(504) 555-0142",
+    "opportunity_type": "Shower",
+    "activity_log_raw": "2026-11-30T10:00:00-06:00 | inbound_call | Jane called about a shower",
+    "notes": "Inbound call 10:00 AM CT.",
+    "source": "Other ",
+}
+
+
+class Journal:
+    def __init__(self, leads):
+        self.leads = {lead["id"]: dict(lead) for lead in leads}
+
+    def get(self, lead_id):
+        return self.leads.get(lead_id)
+
+    def update_fields(self, lead_id, fields):
+        self.leads[lead_id].update(fields)
+
+    def add_activity(self, lead_id, kind, note):
+        lead = self.leads[lead_id]
+        lead["activity_log_raw"] = (lead.get("activity_log_raw") or "") + f"\n{kind} | {note}"
+
+
+@pytest.fixture
+def env(monkeypatch):
+    monkeypatch.setenv("AI_CALL_PRICING_JSON", json.dumps(BOOK))
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC" + "0" * 32)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test-auth-token")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+15042300550")
+    monkeypatch.setenv("OWNER_PHONE", "+15042644919")
+    monkeypatch.setenv("PUBLIC_BACKEND_URL", ORIGIN)
+    for name in ("AI_CALLS", "OPENAI_API_KEY", "RYAN_CALENDAR_ICS_URL", "SQUARE_ACCESS_TOKEN",
+                 "SQUARE_LOCATION_ID", "SQUARE_DEPOSIT_URL", "AI_CALL_PRICING_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    ai.reset_state()
+    voice_audio.reset()
+    yield
+    ai.reset_state()
+
+
+def scripted(*decisions):
+    queue = list(decisions)
+
+    async def ask(_session):
+        return queue.pop(0) if queue else {"action": "goodbye", "say": "Bye now!"}
+
+    return ask
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------- price book
+def test_price_book_drops_invalid_jobs_and_needs_env(env, monkeypatch):
+    book = pricing.load()
+    assert "broken" not in book["jobs"] and "tub_to_shower" in book["jobs"]
+    monkeypatch.delenv("AI_CALL_PRICING_JSON")
+    assert pricing.load() is None
+    monkeypatch.setenv("AI_CALL_PRICING_JSON", "{not json")
+    assert pricing.load() is None
+
+
+def test_offers_step_down_and_never_below_floor(env):
+    book = pricing.load()
+    rng = pricing.price_range(book, "tub_to_shower", None)
+    assert (rng["open"], rng["floor"]) == (3000, 2000)
+    assert [pricing.offer(rng, i, 2) for i in range(5)] == [3000, 2500, 2000, 2000, 2000]
+    assert pricing.acceptable(rng, 2000) and not pricing.acceptable(rng, 1999)
+    over = pricing.price_range(book, "tub_to_shower", 120)
+    assert over["floor"] == 2200  # 20 sq ft over the cap at the overage floor rate
+
+
+def test_sqft_jobs_need_a_size_and_respect_min(env):
+    book = pricing.load()
+    assert pricing.price_range(book, "microcement_shower", None) is None
+    small = pricing.price_range(book, "microcement_shower", 30)
+    assert small["floor"] == 750 and small["open"] == 1000  # billed at the 50 sq ft minimum
+
+
+def test_repo_has_no_real_prices():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    for path in (root / "services" / "ai_call_pricing.py", root / "services" / "ai_call_service.py"):
+        text = path.read_text()
+        for real in ("4500", "4,500", "4750", "4,750", "2900", "2,900"):
+            assert real not in text, f"{real} in {path.name}"
+
+
+# ---------------------------------------------------------------- who we may call
+def test_off_by_default_places_nothing(env):
+    assert ai.mode() == "off"
+    with pytest.raises(ValueError, match="off"):
+        run(ai.start_call(INBOUND_LEAD, now=NOW))
+
+
+def test_test_mode_refuses_real_leads(env, monkeypatch):
+    monkeypatch.setenv("AI_CALLS", "test")
+    with pytest.raises(ValueError, match="test call"):
+        run(ai.start_call(INBOUND_LEAD, now=NOW))
+
+
+def test_only_people_who_contacted_us_first(env):
+    assert ai.refusal(INBOUND_LEAD, NOW) is None
+    cold = {"id": "recB", "contact_phone": "5045550199", "source": "NOLA permits public record",
+            "notes": "Permit 24-1234", "activity_log_raw": ""}
+    assert "never contacted us first" in ai.refusal(cold, NOW)
+    texted = dict(cold, notes="Text from (504) 555-0199 at 9:00 AM CT.\nPhoto: https://x")
+    assert ai.refusal(texted, NOW) is None
+
+
+def test_opt_out_window_and_repeat_limits(env):
+    stop = dict(INBOUND_LEAD, activity_log_raw=INBOUND_LEAD["activity_log_raw"] + "\nsms_opt_out | STOP")
+    assert "STOP" in ai.refusal(stop, NOW)
+    late = NOW.replace(hour=19)
+    assert "calling window" in ai.refusal(INBOUND_LEAD, late)
+    called = dict(INBOUND_LEAD, activity_log_raw=INBOUND_LEAD["activity_log_raw"]
+                  + "\nai_call | ai_call 2026-12-01T09:00:00-06:00 outcome=no answer")
+    assert "24 hours" in ai.refusal(called, NOW)
+
+
+# ---------------------------------------------------------------- the conversation
+def test_quote_counter_floor_and_close(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.slots = ai.candidate_slots(NOW, None)
+
+    async def go():
+        out = []
+        for decision in (
+            {"action": "quote", "job_type": "tub_to_shower", "say": "Great, let me get you a number."},
+            {"action": "counter", "customer_offer": 1500, "say": "I can do $1,500 for you!"},
+            {"action": "counter", "customer_offer": None},
+            {"action": "counter", "customer_offer": 1800},
+            {"action": "accept"},
+            {"action": "book_visit", "slot": 1},
+        ):
+            session.user_turns += 1
+            session.turns.append({"role": "user", "text": "..."})
+            out.append(await ai.reply(session, ask=scripted(decision), now=NOW))
+        return out
+
+    said = run(go())
+    assert "$3,000" in said[0][0]
+    assert "$2,500" in said[1][0] and "1,500" not in said[1][0]  # model's number thrown away
+    assert "$2,000" in said[2][0]
+    assert "best Ryan can do" in said[3][0] and "$2,000" in said[3][0]
+    assert session.agreed_price == 2000 and session.outcome == "closed"
+    assert "walkthrough" in said[4][0] and "or" in said[4][0]
+    assert session.visit_slot and session.visit_slot in said[5][0]
+
+
+def test_customer_offer_inside_range_is_taken(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def go():
+        await ai.reply(session, ask=scripted({"action": "quote", "job_type": "full_bath"}), now=NOW)
+        return await ai.reply(session, ask=scripted({"action": "counter", "customer_offer": "3,420"}), now=NOW)
+
+    say, _ = run(go())
+    assert session.agreed_price == 3400 and "$3,400" in say
+
+
+def test_no_price_book_means_walkthrough_not_a_number(env, monkeypatch):
+    monkeypatch.delenv("AI_CALL_PRICING_JSON")
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.slots = ai.candidate_slots(NOW, None)
+    say, nxt = run(ai.reply(session, ask=scripted({"action": "quote", "job_type": "tub_to_shower"}), now=NOW))
+    assert "$" not in say and "walkthrough" in say and nxt == "ask"
+
+
+def test_sqft_job_asks_for_size(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    say, _ = run(ai.reply(session, ask=scripted({"action": "quote", "job_type": "microcement_shower"}), now=NOW))
+    assert "how big" in say.lower() and "$" not in say
+
+
+@pytest.mark.parametrize("bad, expect", [
+    ("Ryan is fully licensed and insured.", "in progress"),
+    ("He's licensed and insured, don't worry.", "in progress"),
+    ("Hi, this is Ryan.", "AI assistant"),
+    ("No, I'm a real person!", "AI assistant"),
+    ("That'll run about five thousand dollars.", ""),
+    ("Probably around 4k.", ""),
+])
+def test_model_slips_are_replaced(bad, expect):
+    cleaned = ai.clean_say(bad)
+    assert (expect in cleaned) if expect else cleaned == ""
+
+
+def test_model_failure_ends_politely(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def none(_s):
+        return None
+    say, nxt = run(ai.reply(session, ask=none, now=NOW))
+    assert nxt == "end" and "Ryan" in say and session.outcome.startswith("needs Ryan")
+
+
+def test_answer_twiml_speaks_first_and_listens(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = ai.answer_twiml(session)
+    root = ElementTree.fromstring(xml)
+    gather = root.find("Gather")
+    assert gather is not None and gather.get("input") == "speech"
+    first = list(gather)[0]
+    assert first.tag in {"Say", "Play"}
+    assert "Ryan's assistant" in (first.text or "") or first.tag == "Play"
+    assert "t=" + session.token in gather.get("action")
+
+
+def test_calendar_conflicts_are_skipped():
+    ics = (
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=America/Chicago:20261202T080000\r\n"
+        "DTEND;TZID=America/Chicago:20261202T180000\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261203\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    busy = ai.busy_blocks(ics)
+    slots = ai.candidate_slots(NOW, busy)
+    days = [slot.date().isoformat() for slot in slots]
+    assert "2026-12-02" not in days and "2026-12-03" not in days
+    assert slots[0].date().isoformat() == "2026-12-04"
+
+
+# ---------------------------------------------------------------- after the call
+def test_finalize_writes_job_texts_customer_and_ryan(env):
+    svc = Journal([INBOUND_LEAD])
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    session.visit_slot = "Thursday at 1 p.m."
+    session.turns = [{"role": "user", "text": "Sounds good, let's do it."}]
+    sent = {}
+    jobs = []
+
+    res = run(ai.finalize(
+        session, {"CallStatus": "completed", "CallDuration": "180"}, svc=svc, now=NOW,
+        send_ryan=lambda body: sent.setdefault("ryan", body) and "SMryan",
+        send_customer=lambda to, body: sent.setdefault("customer", (to, body)) and "SMcust",
+        make_link=lambda s, amount: f"https://square.link/u/test{amount}",
+        create_job=lambda s, when: jobs.append(s) or "recJOB",
+    ))
+    assert res["outcome"] == "closed" and jobs
+    to, body = sent["customer"]
+    assert to == "+15045550142" and "$2,500" in body and "square.link/u/test625" in body
+    assert "CLOSED" in sent["ryan"] and "floor $2,000" in sent["ryan"] and "Jobs row added" in sent["ryan"]
+    assert "calendar NOT checked" in sent["ryan"]
+    assert "ai_call" in svc.leads["recAAA"]["activity_log_raw"]
+    assert "AI follow-up call" in svc.leads["recAAA"]["notes"]
+    # second status callback does nothing
+    assert run(ai.finalize(session, {"CallStatus": "completed"}, svc=svc))["outcome"] == "already finalized"
+
+
+def test_test_call_never_writes_airtable(env):
+    svc = Journal([INBOUND_LEAD])
+    session = ai.AICall({"id": "test", "decision_maker": "Ryan"}, "+15042644919", test=True)
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 3000, "closed"
+    jobs, sent = [], []
+    run(ai.finalize(session, {"CallStatus": "completed"}, svc=svc, now=NOW,
+                    send_ryan=lambda b: sent.append(b) or "SM1",
+                    send_customer=lambda t, b: "SM2",
+                    make_link=lambda s, a: None,
+                    create_job=lambda s, w: jobs.append(s) or "recJOB"))
+    assert not jobs and sent[0].startswith("TEST AI call")
+
+
+def test_opted_out_on_call_gets_no_text_and_note(env):
+    svc = Journal([INBOUND_LEAD])
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    run(ai.reply(session, ask=scripted({"action": "optout"}), now=NOW))
+    texts = []
+    run(ai.finalize(session, {"CallStatus": "completed"}, svc=svc, now=NOW,
+                    send_ryan=lambda b: "SM", send_customer=lambda t, b: texts.append(b)))
+    assert not texts and "Do not call" in svc.leads["recAAA"]["notes"]
+
+
+def test_simulate_runs_without_twilio(env):
+    res = run(ai.simulate(INBOUND_LEAD, ["Yes, tub to shower, standard size.", "Okay, deal."], ask=scripted(
+        {"action": "quote", "job_type": "tub_to_shower"}, {"action": "accept"}), now=NOW))
+    assert res["outcome"] == "closed" and res["agreed_price"] == 3000 and res["floor"] == 2000
+    assert res["refusal_if_real"] is None
+
+
+def test_status_shows_no_prices(env):
+    out = ai.status()
+    assert out["mode"] == "off" and out["pricing_loaded"] is True
+    assert "3000" not in json.dumps(out)

@@ -1,0 +1,70 @@
+# AI follow-up calls
+
+Calls back people who **contacted us first**, answers questions, agrees a
+price inside Ryan's private range, and books the walkthrough. Code:
+`backend/services/ai_call_service.py`, `backend/services/ai_call_pricing.py`.
+
+## Off until tested
+
+| `AI_CALLS` | What happens |
+| --- | --- |
+| `off` (default) | Nothing dials. `/api/ai-calls/simulate` still works (no Twilio, no texts, no writes). |
+| `test` | Only `POST /api/ai-calls/test` works. It calls Ryan's own phone (`OWNER_PHONE`) as a pretend lead. Nothing is written to Airtable. |
+| `on` | `POST /api/ai-calls/lead/{id}` calls a lead that passes every check. |
+
+Nothing runs on a timer. A call is placed only when someone (Ryan or the COO
+bot) posts to the endpoint with the app password.
+
+## Settings (API service)
+
+| Name | Needed | What |
+| --- | --- | --- |
+| `AI_CALL_PRICING_JSON` or `AI_CALL_PRICING_FILE` | yes | Private price book (shape in `ai_call_pricing.py`). **Never commit real prices; this repo is public.** Without it the assistant never says a number and books walkthroughs only. |
+| `OPENAI_API_KEY` | yes | Conversation (gpt-4o-mini) and the pre-rendered voice (gpt-4o-mini-tts "marin"; Chirp3 `<Say>` fallback). |
+| `RYAN_CALENDAR_ICS_URL` | optional | Ryan's private iCal (busy-time) link. Walkthrough times skip busy blocks. Without it, Ryan's summary says "calendar NOT checked". Recurring events are not expanded. |
+| `SQUARE_ACCESS_TOKEN` + `SQUARE_LOCATION_ID` | optional | Creates a Square payment link for the deposit (one try). `SQUARE_ENV=sandbox` for testing. |
+| `SQUARE_DEPOSIT_URL` | optional | Static Square link used when the API isn't set or fails. |
+| `AI_CALL_JOBS_PRICE_FIELD` | optional | Jobs field ID for the agreed price (the price is always in the Job name). |
+| `AI_CALL_VISIT_HOURS` / `AI_CALL_VISIT_DAYS` / `AI_CALL_VISIT_MINUTES` | optional | Walkthrough slots. Defaults `9,13,16`, Mon-Sat (`0,1,2,3,4,5`), 60 minutes. |
+| `AI_CALL_MODEL`, `AI_CALL_MODEL_TIMEOUT` | optional | Defaults `gpt-4o-mini`, 3.5 s. |
+
+Deposit amount comes from `deposit_pct` in the price book. While it is null,
+the customer is told Ryan will send the deposit invoice.
+
+## Guardrails (in code)
+
+- Only leads with an inbound call/text, a reply, or a consent flag. Never a
+  cold public-record lead. Opt-outs and Do Not Contact block. 9am-6pm in the
+  lead's time zone. One AI call per lead per 24 h, two total.
+- The model never sees or says a number. It asks to quote/counter/accept and
+  the code sets the price: open, then equal steps down to the floor, never
+  below. A customer's own number is accepted only inside the range. Any
+  dollar figure the model writes itself is dropped.
+- Says it is Ryan's assistant; admits being an AI assistant when asked; never
+  claims to be Ryan; license answer is the honest line only.
+- Opening line is rendered before dialing; machine detection is async, so the
+  person hears it on pickup. A machine gets a short voicemail.
+- One try for every paid call (Twilio, OpenAI, Square, Airtable). No retries.
+
+## After the call
+
+- Leads: Activity Log `ai_call ... outcome=...` and the transcript on Notes.
+- Jobs (`tblye2vOwAli05sEw`): a `quoted` row when a price was agreed or a
+  walkthrough booked, linked to the lead, source `phone/text`.
+- Customer: one summary text (price, exclusions, walkthrough, deposit link).
+- Ryan: one summary text (outcome, price vs floor, walkthrough, calendar check).
+
+## Twilio webhooks
+
+Set per call by the API; nothing to configure on the number:
+`/api/twilio/voice/ai-call/{answer,turn,status,amd}` (signature-checked).
+
+## Try it
+
+```
+# dry run (no call)
+curl -X POST $API/api/ai-calls/simulate -H "x-app-password: ..." -H 'content-type: application/json' \
+  -d '{"lead": {"decision_maker": "Jane", "opportunity_type": "Shower"}, "lines": ["Yeah, tub to shower, normal size", "Can you do it cheaper?", "Okay deal"]}'
+# with AI_CALLS=test: call Ryan's phone
+curl -X POST $API/api/ai-calls/test -H "x-app-password: ..." -H 'content-type: application/json' -d '{"project": "tub to shower"}'
+```
