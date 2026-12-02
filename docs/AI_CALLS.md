@@ -28,8 +28,11 @@ bot) posts to the endpoint with the app password.
 | `AI_CALL_VISIT_HOURS` / `AI_CALL_VISIT_DAYS` / `AI_CALL_VISIT_MINUTES` | optional | Walkthrough slots. Defaults `9,13,16`, Mon-Sat (`0,1,2,3,4,5`), 60 minutes. |
 | `AI_CALL_MODEL`, `AI_CALL_MODEL_TIMEOUT` | optional | Defaults `gpt-4o-mini`, 3.5 s. |
 
-Deposit amount comes from `deposit_pct` in the price book. While it is null,
-the customer is told Ryan will send the deposit invoice.
+Deposit amount comes from `deposit_pct` in the price book (0.5 means 50%).
+That deposit is to start the job and buy materials; the rest is due when the
+work is done. It is never a fee to hold a walkthrough or "lock in a spot."
+A walkthrough-only booking does not mention a deposit. While `deposit_pct`
+is null, the customer is told Ryan will send the start-of-job deposit invoice.
 
 ## Guardrails (in code)
 
@@ -51,7 +54,7 @@ the customer is told Ryan will send the deposit invoice.
 - Leads: Activity Log `ai_call ... outcome=...` and the transcript on Notes.
 - Jobs (`tblye2vOwAli05sEw`): a `quoted` row when a price was agreed or a
   walkthrough booked, linked to the lead, source `phone/text`.
-- Customer: one summary text (price, exclusions, walkthrough, deposit link).
+- Customer: one summary text (price, exclusions, walkthrough, and, after a close, the start-of-job deposit and completion balance). A walkthrough-only booking does not mention a deposit.
 - Ryan: one summary text (outcome, price vs floor, walkthrough, calendar check).
 
 ## Twilio webhooks
