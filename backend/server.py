@@ -3451,6 +3451,125 @@ async def twilio_sms_inbound(request: Request):
     return _xml(texts.EMPTY_TWIML)
 
 
+# ============================================================================
+# AI follow-up calls (services/ai_call_service.py). Off unless AI_CALLS=test|on.
+# Placing a call needs the app password; Twilio callbacks are signature-checked.
+# ============================================================================
+class AICallTestBody(BaseModel):
+    project: str = "tub to shower"
+    name: str = "Ryan"
+
+
+class AICallSimBody(BaseModel):
+    lead_id: Optional[str] = None
+    lead: Optional[Dict[str, Any]] = None
+    lines: List[str] = []
+
+
+@api_router.get("/ai-calls/status")
+async def ai_calls_status():
+    from services import ai_call_service as ai
+    return ai.status()
+
+
+@api_router.post("/ai-calls/lead/{opp_id}")
+async def ai_call_lead(opp_id: str):
+    from services import ai_call_service as ai
+    _svc, opp = await _load_lead(opp_id)
+    if not opp:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    try:
+        return await ai.start_call(opp)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail={"ok": False, "error": "refused", "message": str(exc)})
+
+
+@api_router.post("/ai-calls/test")
+async def ai_call_test(body: AICallTestBody):
+    """Calls Ryan's own phone (OWNER_PHONE) as a pretend lead. Nothing is written to Airtable."""
+    from services import ai_call_service as ai
+    lead = {"id": "test", "decision_maker": body.name[:40], "opportunity_type": body.project[:60],
+            "notes": "Test call placed from /api/ai-calls/test."}
+    try:
+        return await ai.start_call(lead, test=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail={"ok": False, "error": "refused", "message": str(exc)})
+
+
+@api_router.post("/ai-calls/simulate")
+async def ai_call_simulate(body: AICallSimBody):
+    """Dry run: the real assistant and price book, typed customer lines, no call, no texts, no writes."""
+    from services import ai_call_service as ai
+    lead = dict(body.lead or {})
+    if body.lead_id:
+        _svc, opp = await _load_lead(body.lead_id)
+        if not opp:
+            raise HTTPException(status_code=404, detail="Opportunity not found")
+        lead = opp
+    return await ai.simulate(lead, [str(line) for line in body.lines][:14])
+
+
+async def _ai_call_params(request: Request):
+    from services import ai_call_service as ai
+    params = await _twilio_form(request)
+    if not _twilio_authorized(request, params):
+        return None, None
+    return params, ai.get_session(request.query_params.get("t") or "")
+
+
+@api_router.post("/twilio/voice/ai-call/answer")
+async def twilio_ai_call_answer(request: Request):
+    from services import ai_call_service as ai
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    return _xml(ai.answer_twiml(session))
+
+
+@api_router.post("/twilio/voice/ai-call/turn")
+async def twilio_ai_call_turn(request: Request):
+    from services import ai_call_service as ai
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    try:
+        twiml = await ai.handle_turn(session, params.get("SpeechResult") or "")
+    except Exception as exc:  # noqa: BLE001 - the person still hears a polite goodbye
+        logger.warning("AI call turn failed: %s", type(exc).__name__)
+        twiml = ai.end_twiml(ai._FALLBACK_LINE)
+    return _xml(twiml)
+
+
+@api_router.post("/twilio/voice/ai-call/amd")
+async def twilio_ai_call_amd(request: Request):
+    from services import ai_call_service as ai
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    await _bg(ai.handle_amd, session, params)
+    return {"ok": True}
+
+
+@api_router.post("/twilio/voice/ai-call/status")
+async def twilio_ai_call_status(request: Request, background: BackgroundTasks):
+    from services import ai_call_service as ai
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    status_value = str(params.get("CallStatus") or "").lower()
+    if session is not None and status_value in {"completed", "busy", "failed", "no-answer", "canceled"}:
+        svc = get_opportunity_service()
+
+        async def _finish():
+            try:
+                await ai.finalize(session, params, svc=svc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("AI call finalize failed: %s", type(exc).__name__)
+
+        background.add_task(_finish)
+    return {"ok": True}
+
+
 # Registered last: include_router copies api_router's routes at call time,
 # so any @api_router route defined below an earlier call was never served
 # (outreach queue, fresh-intel, portfolio-check, outreach-write all 404'd).
