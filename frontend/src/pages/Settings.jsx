@@ -278,9 +278,16 @@ const SPEECH_WAIT_CHOICES = [
   { value: "5", label: "5 seconds" },
 ];
 
+const VOICE_ENGINE_CHOICES = [
+  { value: "relay", label: "ConversationRelay (fast, natural voice)" },
+  { value: "classic", label: "Classic Gather (old)" },
+];
+
 const AiCallPauseSection = () => {
   const [wait, setWait] = useState("auto");
   const [current, setCurrent] = useState("auto");
+  const [engine, setEngine] = useState("relay");
+  const [currentEngine, setCurrentEngine] = useState("relay");
   const [persisted, setPersisted] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -290,20 +297,25 @@ const AiCallPauseSection = () => {
       const v = String(r?.settings?.ai_call_speech_wait || "auto");
       setWait(v);
       setCurrent(v);
+      const e = r?.settings?.ai_call_voice_engine === "classic" ? "classic" : "relay";
+      setEngine(e);
+      setCurrentEngine(e);
       setPersisted(r?.persisted !== false);
       setLoaded(true);
     }).catch(() => setLoaded(true));
   }, []);
 
+  const engineLabel = (v) => (VOICE_ENGINE_CHOICES.find((c) => c.value === v) || VOICE_ENGINE_CHOICES[0]).label;
   const label = (v) => (SPEECH_WAIT_CHOICES.find((c) => c.value === v) || SPEECH_WAIT_CHOICES[0]).label;
 
   const save = async () => {
     setSaving(true);
     try {
-      const saved = await saveUserSettings({ ai_call_speech_wait: wait });
+      const saved = await saveUserSettings({ ai_call_speech_wait: wait, ai_call_voice_engine: engine });
       const v = String(saved?.ai_call_speech_wait || wait);
       setCurrent(v);
-      toast.success("AI call pause saved. It applies to the next call.");
+      setCurrentEngine(saved?.ai_call_voice_engine === "classic" ? "classic" : engine);
+      toast.success("AI call settings saved. They apply to the next call.");
     } catch (err) {
       toast.error(err?.response?.data?.detail || "Save failed");
     } finally {
@@ -314,16 +326,36 @@ const AiCallPauseSection = () => {
   return (
     <section data-testid="section-ai-call-pause">
       <div className="mono text-[10px] uppercase tracking-widest text-neutral-500 mb-3 inline-flex items-center gap-1.5">
-        <Phone size={11} /> AI call pause
+        <Phone size={11} /> AI call voice &amp; pause
       </div>
       <div className="bh-surface rounded p-5 space-y-3">
         <p className="text-[13px] text-[var(--bh-ink-2)]">
           How long the AI closer waits after the caller stops talking before it answers.
           Auto answers at the first pause, which is the quickest. A longer wait lets people
           finish a thought but adds that many seconds before every reply. It applies to the
-          next call.
+          next call. The pause applies to Classic Gather only; ConversationRelay detects the
+          end of each sentence itself.
         </p>
         <div className="flex items-center gap-3 flex-wrap">
+          <label className="text-[12px] text-[var(--bh-ink-mute)]" htmlFor="settings-ai-call-engine">Voice engine</label>
+          <select
+            id="settings-ai-call-engine"
+            value={engine}
+            onChange={(e) => setEngine(e.target.value)}
+            disabled={!loaded}
+            data-testid="settings-ai-call-engine"
+            className="bh-input w-72"
+          >
+            {VOICE_ENGINE_CHOICES.map((c) => (
+              <option key={c.value} value={c.value}>{c.label}</option>
+            ))}
+          </select>
+          <span className="text-[12px] text-[var(--bh-ink-mute)]" data-testid="settings-ai-call-engine-current">
+            Current: {engineLabel(currentEngine)}
+          </span>
+        </div>
+        <div className="flex items-center gap-3 flex-wrap">
+          <label className="text-[12px] text-[var(--bh-ink-mute)]">Pause</label>
           <select
             value={wait}
             onChange={(e) => setWait(e.target.value)}
@@ -338,7 +370,7 @@ const AiCallPauseSection = () => {
           <button
             type="button"
             onClick={save}
-            disabled={saving || !loaded || wait === current}
+            disabled={saving || !loaded || (wait === current && engine === currentEngine)}
             data-testid="settings-ai-call-pause-save"
             className="btn-gold inline-flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
           >

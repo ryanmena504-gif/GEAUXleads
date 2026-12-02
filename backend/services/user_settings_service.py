@@ -34,6 +34,8 @@ EDITABLE_KEYS = {
     # How long the AI closer waits after the caller stops talking before it answers.
     # "auto" (Twilio ends speech at the first pause) or whole seconds 1-5.
     "ai_call_speech_wait",
+    # "relay" (Twilio ConversationRelay, fast) or "classic" (<Gather> speech).
+    "ai_call_voice_engine",
 }
 
 # Allowed email-provider modes for building compose URLs. Gmail's compose
@@ -56,6 +58,7 @@ DEFAULTS: Dict[str, Any] = {
     "daily_outreach_target": "10",
     "recent_job_area": "",
     "ai_call_speech_wait": "auto",
+    "ai_call_voice_engine": "relay",
 }
 
 
@@ -127,6 +130,11 @@ def validate_patch(patch: Dict[str, Any]) -> Dict[str, Optional[str]]:
                 if not 0.5 <= n <= 5:
                     raise ValueError("ai_call_speech_wait must be 'auto' or between 1 and 5 seconds")
                 s = str(max(1, int(round(n))))
+        if k == "ai_call_voice_engine":
+            low = s.lower()
+            if low and low not in ("relay", "classic"):
+                raise ValueError("ai_call_voice_engine must be 'relay' or 'classic'")
+            s = low
         clean[k] = s or None
     return clean
 

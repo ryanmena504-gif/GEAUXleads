@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Request, BackgroundTasks, Header
+from fastapi import FastAPI, APIRouter, HTTPException, Request, BackgroundTasks, Header, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -1867,6 +1867,8 @@ class UserSettingsPatch(BaseModel):
     daily_outreach_target: Optional[int] = None
     # "auto" or 1-5 seconds: how long the AI closer waits after the caller stops talking.
     ai_call_speech_wait: Optional[Any] = None
+    # "relay" (ConversationRelay) or "classic" (<Gather>).
+    ai_call_voice_engine: Optional[str] = None
 
 
 @api_router.get("/settings/user")
@@ -3540,6 +3542,43 @@ async def twilio_ai_call_turn(request: Request):
         logger.warning("AI call turn failed: %s", type(exc).__name__)
         twiml = ai.end_twiml(ai._FALLBACK_LINE)
     return _xml(twiml)
+
+
+@api_router.post("/twilio/voice/ai-call/relay-done")
+async def twilio_ai_call_relay_done(request: Request):
+    """<Connect><ConversationRelay> ended. Falls back to the classic path if it never started."""
+    from services import relay_call
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    return _xml(relay_call.done_twiml(session, params))
+
+
+@api_router.websocket("/twilio/voice/ai-call/relay")
+async def twilio_ai_call_relay(ws: WebSocket):
+    """ConversationRelay socket: caller text in, reply text out. Signature-checked handshake."""
+    from services import ai_call_service as ai
+    from services import relay_call
+
+    if not relay_call.signature_ok(ws.url.path, ws.url.query, ws.headers.get("x-twilio-signature", "")):
+        logger.warning("AI relay socket refused: bad signature")
+        await ws.close(code=1008)
+        return
+    session = ai.get_session(ws.query_params.get("t") or "")
+    if session is None:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    convo = relay_call.RelayConversation(session, ws.send_json)
+    try:
+        while True:
+            await convo.handle(await ws.receive_json())
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI relay socket error: %s", type(exc).__name__)
+    finally:
+        await convo.close()
 
 
 @api_router.post("/twilio/voice/ai-call/reply")
