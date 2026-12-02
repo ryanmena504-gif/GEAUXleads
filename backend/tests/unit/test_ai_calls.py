@@ -68,7 +68,8 @@ def env(monkeypatch):
     monkeypatch.setenv("OWNER_PHONE", "+15042644919")
     monkeypatch.setenv("PUBLIC_BACKEND_URL", ORIGIN)
     for name in ("AI_CALLS", "OPENAI_API_KEY", "RYAN_CALENDAR_ICS_URL", "SQUARE_ACCESS_TOKEN",
-                 "SQUARE_LOCATION_ID", "SQUARE_DEPOSIT_URL", "AI_CALL_PRICING_FILE"):
+                 "SQUARE_LOCATION_ID", "SQUARE_DEPOSIT_URL", "AI_CALL_PRICING_FILE",
+                 "CASHAPP_URL", "CASHAPP_HANDLE", "VENMO_URL", "VENMO_HANDLE"):
         monkeypatch.delenv(name, raising=False)
     ai.reset_state()
     voice_audio.reset()
@@ -520,3 +521,48 @@ def test_placeholder_deposit_url_is_dropped(env):
     assert "square.link" not in body and "EXAMPLE" not in body
     assert ai._real_deposit_link("https://square.link/u/EXAMPLE") is None
     assert ai._real_deposit_link("https://squareup.com/u/realpay") == "https://squareup.com/u/realpay"
+
+
+def test_close_without_square_offers_cashapp(env, monkeypatch):
+    monkeypatch.setenv("CASHAPP_URL", "https://cash.app/$theshirtlesshandyman")
+    monkeypatch.setenv("CASHAPP_HANDLE", "TheShirtlessHandyman")
+    svc = Journal([INBOUND_LEAD])
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    sent = {}
+    run(ai.finalize(
+        session, {"CallStatus": "completed"}, svc=svc, now=NOW,
+        send_ryan=lambda body: sent.setdefault("ryan", body) or "SMryan",
+        send_customer=lambda to, body: sent.setdefault("customer", body) or "SMcust",
+        create_job=lambda s, when: "recJOB",
+    ))
+    body = sent["customer"]
+    assert "Ryan will send the deposit invoice" in body
+    assert "https://cash.app/$theshirtlesshandyman" in body
+    assert "Cash App" in body
+    assert "note your name and address" in body
+    assert "Venmo" not in body
+    assert "EXAMPLE" not in body
+    assert "https://cash.app/$theshirtlesshandyman" in sent["ryan"]
+
+
+def test_venmo_is_omitted_without_a_real_url(env, monkeypatch):
+    monkeypatch.setenv("VENMO_HANDLE", "TheShirtlessHandyman")
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    body = ai.customer_text(session, None, 625)
+    assert "Venmo" not in body and "venmo.com" not in body
+    monkeypatch.setenv("VENMO_URL", "https://venmo.com/u/TheShirtlessHandyman")
+    body = ai.customer_text(session, None, 625)
+    assert "Venmo @TheShirtlessHandyman at https://venmo.com/u/TheShirtlessHandyman" in body
+    assert "note your name and address" in body
+
+
+def test_placeholder_cashapp_url_is_dropped(env, monkeypatch):
+    monkeypatch.setenv("CASHAPP_URL", "https://cash.app/$EXAMPLE")
+    assert ai.cashapp_url() is None
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.job_type, session.agreed_price, session.outcome = "tub_to_shower", 2500, "closed"
+    body = ai.customer_text(session, None, 625)
+    assert "cash.app" not in body
+    assert "Ryan will send the deposit invoice" in body
