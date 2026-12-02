@@ -228,6 +228,8 @@ def status() -> Dict[str, Any]:
         "job_types": pricing.job_types(book),
         "deposit_pct_set": bool(book and pricing.deposit_amount(book, 1000)),
         "square": "api" if _square_api_ready() else ("static_link" if _env("SQUARE_DEPOSIT_URL") else "off"),
+        "cashapp": bool(cashapp_url()),
+        "venmo": bool(venmo_url()),
         "calendar": "ics" if _env("RYAN_CALENDAR_ICS_URL") else "off",
         "openai": bool(_env("OPENAI_API_KEY")),
         "twilio_config_error": config_error(need_owner=True),
@@ -1084,11 +1086,60 @@ def _real_deposit_link(url: Optional[str]) -> Optional[str]:
     if not text.startswith("https://"):
         return None
     low = text.lower()
-    if any(token in low for token in ("/example", "example.com", "placeholder", "yourlink", "TODO")):
+    if any(token in low for token in ("/example", "example.com", "$example", "placeholder", "yourlink", "todo")):
         return None
     if "square.link" in low and "/u/example" in low:
         return None
     return text
+
+
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9._-]{2,30}$")
+_CASHAPP_URL_RE = re.compile(r"^https://cash\.app/\$[A-Za-z0-9._-]+$", re.I)
+_VENMO_URL_RE = re.compile(r"^https://venmo\.com/(?:u/)?[A-Za-z0-9._-]+$", re.I)
+
+
+def _clean_handle(value: str) -> str:
+    text = (value or "").strip().lstrip("$@")
+    return text if _HANDLE_RE.fullmatch(text) else ""
+
+
+def cashapp_url() -> Optional[str]:
+    """Public Cash App pay link from CASHAPP_URL, or built from CASHAPP_HANDLE."""
+    url = _real_deposit_link(_env("CASHAPP_URL"))
+    if url and _CASHAPP_URL_RE.fullmatch(url):
+        return url
+    handle = _clean_handle(_env("CASHAPP_HANDLE"))
+    if handle:
+        built = f"https://cash.app/${handle}"
+        return built if _CASHAPP_URL_RE.fullmatch(built) else None
+    return None
+
+
+def venmo_url() -> Optional[str]:
+    """Public Venmo link, only if VENMO_URL is a real venmo.com page (no invented URLs)."""
+    url = _real_deposit_link(_env("VENMO_URL"))
+    if url and _VENMO_URL_RE.fullmatch(url):
+        return url
+    return None
+
+
+def other_pay_options() -> str:
+    """How to pay the start-of-job deposit when Square is not configured. Empty if none."""
+    options = []
+    cash = cashapp_url()
+    if cash:
+        handle = _clean_handle(_env("CASHAPP_HANDLE"))
+        shown = f"${handle} " if handle else ""
+        options.append(f"Cash App {shown}at {cash}".replace("  ", " "))
+    venmo = venmo_url()
+    if venmo:
+        handle = _clean_handle(_env("VENMO_HANDLE"))
+        shown = f"@{handle} " if handle else ""
+        options.append(f"Venmo {shown}at {venmo}".replace("  ", " "))
+    if not options:
+        return ""
+    offer = options[0] if len(options) == 1 else f"{options[0]} or {options[1]}"
+    return f" You can also send it on {offer}. Please note your name and address with the payment."
 
 
 # ---------------------------------------------------------------- after the call
@@ -1108,10 +1159,14 @@ def customer_text(session: AICall, link: Optional[str], deposit: Optional[int]) 
             if real_link:
                 line += f" Start-of-job deposit: {real_link}"
             else:
-                line += " Ryan will send the deposit invoice."
+                # No Square (or a placeholder was dropped): invoice + any verified pay apps.
+                line += " Ryan will send the deposit invoice." + other_pay_options()
             lines.append(line)
         else:
-            lines.append("Ryan will send the deposit invoice.")
+            line = "Ryan will send the deposit invoice."
+            if not real_link:
+                line += other_pay_options()
+            lines.append(line)
         return " ".join(lines)
     if session.visit_slot:
         # Walkthrough-only: never ask for a deposit.
@@ -1254,7 +1309,10 @@ async def finalize(
             elif _square_api_ready() or _env("SQUARE_DEPOSIT_URL"):
                 link_line = "Start-of-job deposit link FAILED - send the deposit invoice"
             else:
+                extra = other_pay_options().strip()
                 link_line = "No Square link set - Ryan will send the deposit invoice"
+                if extra:
+                    link_line += ". " + extra
         else:
             link_line = "Deposit % not set - Ryan will send the deposit invoice"
 

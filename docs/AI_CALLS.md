@@ -24,6 +24,8 @@ bot) posts to the endpoint with the app password.
 | `RYAN_CALENDAR_ICS_URL` | optional | Ryan's private iCal (busy-time) link. Walkthrough times skip busy blocks. Without it, Ryan's summary says "calendar NOT checked". Recurring events are not expanded. |
 | `SQUARE_ACCESS_TOKEN` + `SQUARE_LOCATION_ID` | optional | Creates a Square payment link for the deposit (one try). `SQUARE_ENV=sandbox` for testing. |
 | `SQUARE_DEPOSIT_URL` | optional | Static Square link used when the API isn't set or fails. |
+| `CASHAPP_URL` / `CASHAPP_HANDLE` | optional | Used in the customer deposit text only when Square is not configured. `CASHAPP_URL` must be a real `https://cash.app/$…` link (no placeholders). |
+| `VENMO_URL` / `VENMO_HANDLE` | optional | Same, only if `VENMO_URL` is a real `https://venmo.com/…` page. A handle alone is not enough; we do not invent a Venmo URL. |
 | `AI_CALL_JOBS_PRICE_FIELD` | optional | Jobs field ID for the agreed price (the price is always in the Job name). |
 | `AI_CALL_VISIT_HOURS` / `AI_CALL_VISIT_DAYS` / `AI_CALL_VISIT_MINUTES` | optional | Walkthrough slots. Defaults `9,13,16`, Mon-Sat (`0,1,2,3,4,5`), 60 minutes. |
 | `AI_CALL_MODEL`, `AI_CALL_MODEL_TIMEOUT` | optional | Defaults `gpt-4o-mini`, 3.5 s. |
@@ -31,8 +33,11 @@ bot) posts to the endpoint with the app password.
 Deposit amount comes from `deposit_pct` in the price book (0.5 means 50%).
 That deposit is to start the job and buy materials; the rest is due when the
 work is done. It is never a fee to hold a walkthrough or "lock in a spot."
-A walkthrough-only booking does not mention a deposit. While `deposit_pct`
-is null, the customer is told Ryan will send the start-of-job deposit invoice.
+A walkthrough-only booking does not mention a deposit. If Square is not
+configured, the customer is told Ryan will send the deposit invoice and,
+when a verified Cash App or Venmo link is set, that they can also send
+the start-of-job deposit there and should note their name and address
+with the payment. Placeholder payment links are never sent.
 
 ## Guardrails (in code)
 
