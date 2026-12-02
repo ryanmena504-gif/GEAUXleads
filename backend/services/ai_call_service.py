@@ -105,10 +105,47 @@ _DENIES_AI = re.compile(
     r"\b(?:i'm|i am) (?:not (?:a |an )?(?:robot|ai|bot|machine|computer)|a real person|human)\b",
     re.I,
 )
+_AI_ASK = re.compile(
+    r"\b(?:"
+    r"are you (?:a |an )?(?:robot|ai|bot|machine|computer|real person|human)|"
+    r"is this (?:a |an )?(?:robot|ai|bot|machine|computer)|"
+    r"are you (?:even )?real|are you (?:even )?a (?:real )?person|"
+    r"is this (?:even )?a (?:real )?person|"
+    r"am i talking to (?:a |an )?(?:robot|ai|bot|person|human)"
+    r")\b",
+    re.I,
+)
+_ADMITS_AI = re.compile(
+    r"\b(?:ai assistant|i(?:'m| am) (?:an? )?(?:ai|robot|bot)|artificial intelligence)\b",
+    re.I,
+)
+_PUSHBACK = re.compile(
+    r"\b(?:"
+    r"too (?:high|much|expensive)|way too|out of (?:my )?budget|can'?t afford|"
+    r"pricey|steep|cheaper|come down|lowest|best (?:price|you can do)|"
+    r"all i(?:'?ve| have) got|final offer|can you do|is that the best|"
+    r"any (?:lower|better)|won'?t go (?:that )?high"
+    r")\b",
+    re.I,
+)
+_CANT_SIZE = re.compile(
+    r"\b(?:"
+    r"don'?t know the size|haven'?t measured|can'?t measure|"
+    r"no (?:photos?|pictures?)|don'?t have (?:a )?(?:photos?|pictures?)|"
+    r"just give me a (?:ballpark |rough )?number|give me a (?:ballpark |rough )?number|"
+    r"what do people usually pay|how much do (?:people|you usually)|"
+    r"i really can'?t|have no idea (?:how big|the size)"
+    r")\b",
+    re.I,
+)
+_RYAN_WILL_CALL = re.compile(
+    r"\b(?:ryan will call|have ryan call|ryan(?:'s)? going to call)\b",
+    re.I,
+)
 
 _SYSTEM_PROMPT = """You are on a phone call for Ryan at The Shirtless Handyman in New Orleans. Ryan does microcement showers and floors, tub-to-shower conversions, full bathroom transformations, and Venetian plaster. This person reached out to us first; you are calling them back.
 
-Who you are: Ryan's assistant. If asked whether you are a robot or AI, say yes, you are Ryan's AI assistant. Never say you are Ryan.
+Who you are: Ryan's assistant. If asked whether you are a robot, AI, or a real person, say clearly that yes, you are Ryan's AI assistant. Never dodge, never imply you are human, and never say you are Ryan.
 
 Sound like a warm, relaxed person from New Orleans. One or two short sentences per turn. No lists, no speeches. Ask one thing at a time.
 
@@ -125,7 +162,9 @@ Rules:
 - Licensing or insurance questions: say exactly "Ryan holds a Louisiana business license, and his city license and insurance are in progress right now." Never say licensed and insured.
 - Plumbing by a licensed plumber, glass, fixtures, and haul-off are not included.
 - Ryan does a quick walkthrough before starting to confirm the space; hidden damage is quoted separately.
-- If they want Ryan himself, choose "human". If they say not interested, choose "decline". If they say stop calling / don't call, choose "optout". If they want a call later, choose "callback". When the conversation is done, choose "goodbye".
+- Only use "counter" when they push back on the price or name a lower number. If they just ask what it costs after a quote, do not counter.
+- If they cannot or will not give a size or photos after you have asked, choose "visit" rather than asking again.
+- If they want Ryan himself, choose "human" and tell them Ryan will call. Do not ask to schedule. If they say not interested, choose "decline". If they say stop calling / don't call, choose "optout". If they want a call later, choose "callback". When the conversation is done, choose "goodbye".
 
 Job types you may use (job_type): {job_types}
 
@@ -486,6 +525,13 @@ def _close_line(session: AICall, price: int, now: datetime) -> str:
     )
 
 
+def _last_user(session: "AICall") -> str:
+    for turn in reversed(session.turns):
+        if turn.get("role") == "user":
+            return turn.get("text") or ""
+    return ""
+
+
 def clean_say(say: str) -> str:
     """Spoken text the model wrote. Money, license, and identity slips are replaced."""
     text = " ".join(str(say or "").split())[:320]
@@ -498,6 +544,15 @@ def clean_say(say: str) -> str:
     if _MONEY.search(text):
         return ""
     return text
+
+
+def _with_ai_admission(session: "AICall", say: str) -> str:
+    """If they asked whether this is a robot, the spoken line must admit it."""
+    if not _AI_ASK.search(_last_user(session)):
+        return say
+    if _ADMITS_AI.search(say or ""):
+        return say
+    return (_AI_LINE + " " + say).strip() if say else _AI_LINE
 
 
 # ---------------------------------------------------------------- the brain
@@ -589,19 +644,30 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
             session.concessions = 0
         session.sqft = sqft
     say = clean_say(decision.get("say"))
+    last = _last_user(session)
     max_steps = int((session.book or {}).get("max_concessions") or 2)
+
+    # Unsized jobs go to a walkthrough once the customer can't or won't give a size,
+    # or after a few turns with nothing to price. Don't keep asking.
+    if (
+        not session.range()
+        and session.agreed_price is None
+        and action not in {"optout", "decline", "human", "callback", "goodbye", "book_visit"}
+        and (_CANT_SIZE.search(last) or session.user_turns >= 4)
+    ):
+        action = "visit"
 
     if action in {"quote", "counter", "accept"} and session.agreed_price is None:
         rng = session.range()
         if not rng:
             if session.job_type and not session.sqft and session.book and \
-                    session.book["jobs"][session.job_type]["kind"] == pricing.SQFT:
-                return "Roughly how big is the area? Even something like 8 by 10 helps.", "ask"
+                    session.book["jobs"][session.job_type]["kind"] == pricing.SQFT and not _CANT_SIZE.search(last):
+                return _with_ai_admission(session, "Roughly how big is the area? Even something like 8 by 10 helps."), "ask"
             action = "visit"
         elif action == "accept" and session.last_offer and pricing.acceptable(rng, session.last_offer):
             session.agreed_price = session.last_offer
             session.outcome = "closed"
-            return _close_line(session, session.agreed_price, now), "ask"
+            return _with_ai_admission(session, _close_line(session, session.agreed_price, now)), "ask"
         elif action == "counter" and session.last_offer:
             offered = _as_float(decision.get("customer_offer"))
             if offered and pricing.acceptable(rng, offered):
@@ -609,23 +675,39 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
                 session.agreed_price = max(session.agreed_price, rng["floor"])
                 session.last_offer = session.agreed_price
                 session.outcome = "closed"
-                return _close_line(session, session.agreed_price, now), "ask"
+                return _with_ai_admission(session, _close_line(session, session.agreed_price, now)), "ask"
+            # A plain "how much is it?" after a quote is not pushback. Restate, don't discount.
+            if not offered and not _PUSHBACK.search(last):
+                return _with_ai_admission(
+                    session,
+                    f"That price is {money(session.last_offer)} for the {rng['label']}. How does that sound?",
+                ), "ask"
             if session.last_offer <= rng["floor"]:
                 session.last_offer = rng["floor"]
-                return _floor_line(session, rng["floor"]), "ask"
+                return _with_ai_admission(session, _floor_line(session, rng["floor"])), "ask"
             session.concessions = min(session.concessions + 1, max_steps)
             session.last_offer = pricing.offer(rng, session.concessions, max_steps)
-            return _quote_line(session, session.last_offer, rng, first=False), "ask"
+            return _with_ai_admission(session, _quote_line(session, session.last_offer, rng, first=False)), "ask"
         else:
             session.concessions = 0
             session.last_offer = pricing.offer(rng, 0, max_steps)
-            return _quote_line(session, session.last_offer, rng, first=True), "ask"
+            return _with_ai_admission(session, _quote_line(session, session.last_offer, rng, first=True)), "ask"
 
     if action == "visit":
         if session.outcome != "closed":
             session.outcome = "walkthrough offered"
+        if session.offered_slots:
+            times = " or ".join(session.offered_slots)
+            if session.last_offer and session.range() and session.last_offer <= session.range()["floor"]:
+                line = (
+                    f"{money(session.range()['floor'])} is the best Ryan can do for that scope. "
+                    f"He'd need to see it in person to go any further. {times} still work if you want a walkthrough."
+                )
+            else:
+                line = f"Those same times still work: {times}. Which is better for you?"
+            return _with_ai_admission(session, line), "ask"
         lead_in = say if say and "?" not in say else "No problem, Ryan would want to see it in person."
-        return f"{lead_in} {_slot_offer(session, now)}".strip(), "ask"
+        return _with_ai_admission(session, f"{lead_in} {_slot_offer(session, now)}".strip()), "ask"
     if action == "book_visit" and session.offered_slots:
         try:
             index = int(decision.get("slot") or 0)
@@ -636,34 +718,37 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
         session.visit_at = session.slots[index]
         if session.outcome != "closed":
             session.outcome = "walkthrough booked"
-        return (
+        return _with_ai_admission(
+            session,
             f"You're all set for {session.visit_slot}. I'll text you a confirmation right after this call. "
-            "Anything else I can help with?"
+            "Anything else I can help with?",
         ), "ask"
     if action == "optout":
         session.outcome = "opted out"
-        return "Understood, we won't call again. Sorry to bother you, and have a good day.", "end"
+        return _with_ai_admission(session, "Understood, we won't call again. Sorry to bother you, and have a good day."), "end"
     if action == "decline":
         if session.outcome not in {"closed", "walkthrough booked"}:
             session.outcome = "not interested"
-        return say or "No problem at all. If anything changes, just text us. Have a great day!", "end"
+        return _with_ai_admission(session, say or "No problem at all. If anything changes, just text us. Have a great day!"), "end"
     if action == "human":
         if session.outcome not in {"closed", "walkthrough booked"}:
             session.outcome = "wants Ryan"
-        return say or "Of course. I'll have Ryan call you himself. Thanks!", "end"
+        if not _RYAN_WILL_CALL.search(say or ""):
+            say = "Of course. I'll have Ryan call you himself. Thanks!"
+        return _with_ai_admission(session, say), "end"
     if action == "callback":
         if session.outcome not in {"closed", "walkthrough booked"}:
             session.outcome = "call back later"
-        return say or "No problem, we'll catch you later. Thanks!", "end"
+        return _with_ai_admission(session, say or "No problem, we'll catch you later. Thanks!"), "end"
     if action == "goodbye":
         if session.outcome == "in progress":
             session.outcome = "talked, no decision"
-        return say or _GOODBYE_LINE, "end"
+        return _with_ai_admission(session, say or _GOODBYE_LINE), "end"
     if session.user_turns >= MAX_TURNS:
         if session.outcome == "in progress":
             session.outcome = "talked, no decision"
-        return "I'll have Ryan follow up with you on the rest. Thanks so much!", "end"
-    return say or "Got it. Tell me a little more about the space?", "ask"
+        return _with_ai_admission(session, "I'll have Ryan follow up with you on the rest. Thanks so much!"), "end"
+    return _with_ai_admission(session, say or "Got it. Tell me a little more about the space?"), "ask"
 
 
 # ---------------------------------------------------------------- TwiML
