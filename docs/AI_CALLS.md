@@ -28,7 +28,9 @@ bot) posts to the endpoint with the app password.
 | `VENMO_URL` / `VENMO_HANDLE` | optional | Same, only if `VENMO_URL` is a real `https://venmo.com/…` page. A handle alone is not enough; we do not invent a Venmo URL. |
 | `AI_CALL_JOBS_PRICE_FIELD` | optional | Jobs field ID for the agreed price (the price is always in the Job name). |
 | `AI_CALL_VISIT_HOURS` / `AI_CALL_VISIT_DAYS` / `AI_CALL_VISIT_MINUTES` | optional | Walkthrough slots. Defaults `9,13,16`, Mon-Sat (`0,1,2,3,4,5`), 60 minutes. |
-| `AI_CALL_MODEL`, `AI_CALL_MODEL_TIMEOUT` | optional | Defaults `gpt-4o-mini`, 3.5 s. |
+| `AI_CALL_MODEL`, `AI_CALL_MODEL_TIMEOUT` | optional | Defaults `gpt-4o-mini`, 3.5 s. A slow or malformed model answer is retried once inside the turn. One empty turn asks the caller to repeat; two in a row ends the call politely. |
+
+The pause after the caller stops talking is set in the app: Settings > AI call pause (`ai_call_speech_wait` in the App Settings table). `Auto` (default) answers at the first pause; 1-5 are whole seconds, because Twilio does not take fractions. It is read when a call is placed, so a change applies to the next call. Each turn logs `AI call turn timing: ... model_ms= tts_ms= server_ms=`.
 
 Deposit amount comes from `deposit_pct` in the price book (0.5 means 50%).
 That deposit is to start the job and buy materials; the rest is due when the
