@@ -164,16 +164,24 @@ def test_quote_counter_floor_and_close(env):
 
     async def go():
         out = []
-        for decision in (
+        lines = [
+            "What's it going to cost?",
+            "That's way too high. Can you do two thousand?",
+            "Still too much. What's the lowest you can go?",
+            "Come on, eighteen hundred is all I've got.",
+            "Okay, deal.",
+            "Thursday works.",
+        ]
+        for line, decision in zip(lines, (
             {"action": "quote", "job_type": "tub_to_shower", "say": "Great, let me get you a number."},
             {"action": "counter", "customer_offer": 1500, "say": "I can do $1,500 for you!"},
             {"action": "counter", "customer_offer": None},
             {"action": "counter", "customer_offer": 1800},
             {"action": "accept"},
             {"action": "book_visit", "slot": 1},
-        ):
+        )):
             session.user_turns += 1
-            session.turns.append({"role": "user", "text": "..."})
+            session.turns.append({"role": "user", "text": line})
             out.append(await ai.reply(session, ask=scripted(decision), now=NOW))
         return out
 
@@ -321,3 +329,68 @@ def test_status_shows_no_prices(env):
     out = ai.status()
     assert out["mode"] == "off" and out["pricing_loaded"] is True
     assert "3000" not in json.dumps(out)
+
+
+def test_price_question_after_quote_does_not_discount(env):
+    """A plain 'how much is it?' is not pushback. Stay on the opening price."""
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def go():
+        first, _ = await ai.reply(session, ask=scripted({"action": "quote", "job_type": "tub_to_shower"}), now=NOW)
+        session.turns.append({"role": "user", "text": "How much would that be?"})
+        session.user_turns += 1
+        second, _ = await ai.reply(
+            session, ask=scripted({"action": "counter", "say": "Let me see if I can do better."}), now=NOW
+        )
+        return first, second
+
+    first, second = run(go())
+    assert "$3,000" in first and "$2,500" not in second
+    assert "$3,000" in second
+    assert session.last_offer == 3000
+
+
+def test_unknown_size_books_a_walkthrough(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.slots = ai.candidate_slots(NOW, None)
+
+    async def go():
+        session.user_turns = 3
+        session.turns.append({"role": "user", "text": "I don't really know the size. I haven't measured anything."})
+        return await ai.reply(
+            session,
+            ask=scripted({"action": "ask", "say": "Can you at least describe the space a bit?"}),
+            now=NOW,
+        )
+
+    say, nxt = run(go())
+    assert nxt == "ask" and "walkthrough" in say.lower()
+    assert session.outcome == "walkthrough offered"
+    assert "$" not in say
+
+
+def test_real_person_question_admits_ai(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.turns.append({"role": "user", "text": "Be honest, are you a real person?"})
+    session.user_turns = 1
+    say, _ = run(ai.reply(
+        session,
+        ask=scripted({"action": "ask", "say": "I promise, I'm just here to assist you! Can you share the size?"}),
+        now=NOW,
+    ))
+    assert "AI assistant" in say
+    assert "real person" not in say.lower() or "AI" in say
+
+
+def test_wants_ryan_does_not_ask_to_schedule(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.turns.append({"role": "user", "text": "I'll have Ryan call me himself."})
+    session.user_turns = 1
+    say, nxt = run(ai.reply(
+        session,
+        ask=scripted({"action": "human", "say": "I can definitely arrange that! Would you like me to schedule a call with Ryan?"}),
+        now=NOW,
+    ))
+    assert nxt == "end" and "Ryan call you himself" in say
+    assert "schedule" not in say.lower()
+    assert session.outcome == "wants Ryan"
