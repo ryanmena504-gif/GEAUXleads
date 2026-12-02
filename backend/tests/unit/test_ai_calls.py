@@ -236,13 +236,126 @@ def test_model_slips_are_replaced(bad, expect):
     assert (expect in cleaned) if expect else cleaned == ""
 
 
-def test_model_failure_ends_politely(env):
+def test_one_failed_model_turn_asks_to_repeat_and_keeps_the_call(env):
+    """Call CA0ffea3...: Ryan talked over the opening, the model timed out, and the closer hung up."""
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
 
     async def none(_s):
         return None
     say, nxt = run(ai.reply(session, ask=none, now=NOW))
+    assert nxt == "ask" and "one more time" in say
+    assert session.outcome == "in progress" and "trouble" not in say
+
+
+def test_two_failed_turns_in_a_row_is_an_outage(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def none(_s):
+        return None
+    run(ai.reply(session, ask=none, now=NOW))
+    say, nxt = run(ai.reply(session, ask=none, now=NOW))
     assert nxt == "end" and "Ryan" in say and session.outcome.startswith("needs Ryan")
+
+
+def test_a_good_turn_resets_the_failure_count(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+
+    async def none(_s):
+        return None
+    run(ai.reply(session, ask=none, now=NOW))
+    run(ai.reply(session, ask=scripted({"action": "ask", "say": "Tell me about the tub."}), now=NOW))
+    assert session.model_failures == 0
+    _, nxt = run(ai.reply(session, ask=none, now=NOW))
+    assert nxt == "ask" and session.outcome == "in progress"
+
+
+def test_talking_over_the_opening_gets_a_reply_not_a_hangup(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    ai.answer_twiml(session)
+    flaky = {"n": 0}
+
+    async def ask(_s):
+        flaky["n"] += 1
+        return None if flaky["n"] == 1 else {"action": "ask", "say": "Ha, got it, I'll treat this like a real call. What's the project?"}
+
+    xml = run(ai.handle_turn(session, "Hold on, hold on. This is a test call.", ask=ask, now=NOW))
+    root = ElementTree.fromstring(xml)
+    assert root.find("Gather") is not None
+    assert session.outcome == "in progress"
+    xml = run(ai.handle_turn(session, "Okay, tub to shower.", ask=ask, now=NOW))
+    assert "Gather" in xml and session.outcome == "in progress"
+
+
+def test_ask_model_retries_once_inside_the_turn(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    calls = {"n": 0}
+
+    async def flaky(_s, _key):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise asyncio.TimeoutError()
+        return {"action": "ask", "say": "Sure thing."}
+
+    monkeypatch.setattr(ai, "_complete", flaky)
+    assert run(ai.ask_model(session)) == {"action": "ask", "say": "Sure thing."}
+    assert calls["n"] == 2
+
+
+def test_ask_model_gives_up_after_the_second_try(env, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    calls = {"n": 0}
+
+    async def bad(_s, _key):
+        calls["n"] += 1
+        return {}
+
+    monkeypatch.setattr(ai, "_complete", bad)
+    assert run(ai.ask_model(session)) is None
+    assert calls["n"] == 2
+
+
+def test_gather_uses_the_speech_wait_from_settings(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    assert ElementTree.fromstring(ai.answer_twiml(session)).find("Gather").get("speechTimeout") == "auto"
+    session.speech_wait = "2"
+    assert ElementTree.fromstring(ai.answer_twiml(session)).find("Gather").get("speechTimeout") == "2"
+
+
+def test_speech_wait_setting_is_validated_and_read_at_call_start(env, monkeypatch):
+    from services import user_settings_service as us
+
+    assert us.validate_patch({"ai_call_speech_wait": "AUTO"}) == {"ai_call_speech_wait": "auto"}
+    assert us.validate_patch({"ai_call_speech_wait": 2}) == {"ai_call_speech_wait": "2"}
+    assert us.validate_patch({"ai_call_speech_wait": "2.6"}) == {"ai_call_speech_wait": "3"}
+    for bad in ("0", "9", "soon", "-1"):
+        with pytest.raises(ValueError):
+            us.validate_patch({"ai_call_speech_wait": bad})
+    assert us.normalize_speech_wait(None) == "auto" and us.normalize_speech_wait("junk") == "auto"
+    assert us.DEFAULTS["ai_call_speech_wait"] == "auto"
+
+    class Store:
+        async def get(self):
+            return {"ai_call_speech_wait": "3"}
+
+    monkeypatch.setattr(us, "get_user_settings_service", lambda: Store())
+    assert run(ai.current_speech_wait()) == "3"
+
+    class Broken:
+        async def get(self):
+            raise RuntimeError("airtable down")
+
+    monkeypatch.setattr(us, "get_user_settings_service", lambda: Broken())
+    assert run(ai.current_speech_wait()) == "auto"
+
+
+def test_turn_logs_timing(env, caplog):
+    import logging
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    with caplog.at_level(logging.INFO, logger="bloodhound.ai_call"):
+        run(ai.handle_turn(session, "Tub to shower please", ask=scripted({"action": "ask", "say": "Sure."}), now=NOW))
+    assert any("AI call turn timing" in r.getMessage() and "model_ms=" in r.getMessage() for r in caplog.records)
 
 
 def test_answer_twiml_speaks_first_and_listens(env):

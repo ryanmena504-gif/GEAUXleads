@@ -1865,6 +1865,8 @@ class UserSettingsPatch(BaseModel):
     sender_mailing_address: Optional[str] = None
     email_provider: Optional[str] = None
     daily_outreach_target: Optional[int] = None
+    # "auto" or 1-5 seconds: how long the AI closer waits after the caller stops talking.
+    ai_call_speech_wait: Optional[Any] = None
 
 
 @api_router.get("/settings/user")

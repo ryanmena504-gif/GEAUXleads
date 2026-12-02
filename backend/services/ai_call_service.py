@@ -36,6 +36,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
@@ -81,6 +82,8 @@ _LICENSE_LINE = (
 )
 _AI_LINE = "I'm Ryan's AI assistant. I help him follow up so nobody waits on a callback."
 _FALLBACK_LINE = "Sorry, I'm having a little trouble on my end. I'll have Ryan give you a call himself. Thanks so much!"
+# One slow or garbled model turn is not an outage: ask them to repeat and keep the call going.
+_REPEAT_LINE = "Sorry, I missed part of that. Could you say that one more time?"
 _SILENT_LINE = "Sounds like now's not a good time. I'll send you a quick text instead. Bye now!"
 _VOICEMAIL_LINE = (
     "Hi, this is Ryan's assistant at The Shirtless Handyman, following up on your project. "
@@ -182,6 +185,8 @@ Your job, in order:
 4. If they agree to the price just quoted (for example "let's do it" or "that works"), choose action "accept", even if they also want a walkthrough.
 5. If the job can't be sized on the phone, it's unusual, they want Ryan to see it first, or the price doesn't work after a counter, choose action "visit" (Ryan comes by for a quick walkthrough).
 6. When they pick one of the walkthrough times offered, choose "book_visit" and put 0 for the first time or 1 for the second in slot.
+
+Off-script or confusing moments: if they interrupt, talk over you, joke around, say this is a test, ask something unrelated, or you can't tell what they mean, answer them naturally in one short sentence, or ask one short clarifying question, then steer back to the project. Always give a spoken "say". Never refuse and never go silent. Stay in character as Ryan's assistant.
 
 Rules:
 - NEVER say any dollar amount, number of dollars, or price. The system handles every number.
@@ -326,6 +331,9 @@ class AICall:
         self.slots: List[datetime] = []
         self.calendar_checked = False
         self.outcome = "in progress"
+        self.last_model_ms = 0
+        self.speech_wait = "auto"  # Gather speechTimeout for this call, from Settings
+        self.model_failures = 0  # consecutive turns where the model gave nothing usable
         self.answered_by = ""
         self.finalized = False
         self.started = datetime.now(CHICAGO)
@@ -495,7 +503,7 @@ def opening_line(session: AICall) -> str:
 
 
 def fixed_lines() -> List[str]:
-    return [_LICENSE_LINE, _AI_LINE, _FALLBACK_LINE, _SILENT_LINE, _VOICEMAIL_LINE, _GOODBYE_LINE]
+    return [_LICENSE_LINE, _AI_LINE, _FALLBACK_LINE, _REPEAT_LINE, _SILENT_LINE, _VOICEMAIL_LINE, _GOODBYE_LINE]
 
 
 def _excl(session: AICall) -> str:
@@ -593,6 +601,10 @@ def _with_ai_admission(session: "AICall", say: str) -> str:
 
 # ---------------------------------------------------------------- the brain
 async def ask_model(session: AICall) -> Optional[Dict[str, Any]]:
+    """One model decision. A slow or malformed answer gets one more try inside the turn.
+
+    Twilio waits ~15s for the turn webhook, so the two tries together stay near 6.5s.
+    """
     key = _env("OPENAI_API_KEY")
     if not key:
         return None
@@ -600,11 +612,17 @@ async def ask_model(session: AICall) -> Optional[Dict[str, Any]]:
         timeout = float(_env("AI_CALL_MODEL_TIMEOUT", "3.5"))
     except ValueError:
         timeout = 3.5
-    try:
-        return await asyncio.wait_for(_complete(session, key), max(1.0, min(timeout, 6.0)))
-    except Exception as exc:  # noqa: BLE001 - one try, never retried
-        log.warning("AI call model failed: %s", type(exc).__name__)
-        return None
+    first = max(1.0, min(timeout, 6.0))
+    for attempt, budget in enumerate((first, min(first, 3.0))):
+        try:
+            decision = await asyncio.wait_for(_complete(session, key), budget)
+        except Exception as exc:  # noqa: BLE001 - timeout, API error, or bad JSON
+            log.warning("AI call model failed (try %s): %s", attempt + 1, type(exc).__name__)
+            continue
+        if isinstance(decision, dict) and decision:
+            return decision
+        log.warning("AI call model gave no usable decision (try %s)", attempt + 1)
+    return None
 
 
 def _context(session: AICall) -> str:
@@ -624,15 +642,30 @@ def _context(session: AICall) -> str:
         f"turn: {session.user_turns} of {MAX_TURNS}",
     ]
     history = "\n".join(
-        f"{'Customer' if t['role'] == 'user' else 'Assistant'}: {t['text']}" for t in session.turns[-10:]
+        f"{'Customer' if t['role'] == 'user' else 'Assistant'}: {t['text']}" for t in session.turns[-8:]
     )
     return "State:\n" + "\n".join(state) + f"\n\nLead notes: {notes or 'none'}\n\nCall so far:\n{history}"
 
 
-async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
+_clients: Dict[Tuple[int, str], Any] = {}
+
+
+def _client_for(key: str):
+    """One OpenAI client per event loop, reused across turns so each turn skips the
+    TLS handshake (a fresh client per turn cost roughly 0.2-0.4 s)."""
     from openai import AsyncOpenAI
 
-    client = AsyncOpenAI(api_key=key, max_retries=0, timeout=6.0)
+    ident = (id(asyncio.get_running_loop()), key)
+    client = _clients.get(ident)
+    if client is None:
+        if len(_clients) > 4:
+            _clients.clear()
+        client = _clients[ident] = AsyncOpenAI(api_key=key, max_retries=0, timeout=6.0)
+    return client
+
+
+async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
+    client = _client_for(key)
     types = ", ".join(
         f"{k} ({(session.book or {}).get('jobs', {}).get(k, {}).get('label', k)})"
         for k in pricing.job_types(session.book)
@@ -640,7 +673,7 @@ async def _complete(session: AICall, key: str) -> Optional[Dict[str, Any]]:
     resp = await client.chat.completions.create(
         model=_env("AI_CALL_MODEL", MODEL) or MODEL,
         response_format={"type": "json_object"},
-        max_tokens=180,
+        max_tokens=120,
         temperature=0.4,
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT.format(job_types=types)},
@@ -736,8 +769,14 @@ def first_acceptable_spoken(text: str, rng: Optional[dict]) -> Optional[int]:
 def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -> Tuple[str, str]:
     """(what to say, next) where next is "ask" or "end". All prices are set here."""
     if not decision:
+        # ask_model already retried inside the turn. The first empty turn is most likely a
+        # slow reply or an interruption, so ask them to repeat. Two in a row is a real outage.
+        session.model_failures += 1
+        if session.model_failures < 2:
+            return _REPEAT_LINE, "ask"
         session.outcome = "needs Ryan (assistant error)"
         return _FALLBACK_LINE, "end"
+    session.model_failures = 0
     action = str(decision.get("action") or "ask").strip().lower()
     job_type = str(decision.get("job_type") or "").strip()
     if job_type in pricing.job_types(session.book):
@@ -902,7 +941,7 @@ def _response(inner: str) -> str:
 
 def _gather(text: str, session: AICall) -> str:
     return (
-        '<Gather input="speech" speechTimeout="1" speechModel="phone_call" language="en-US" '
+        f'<Gather input="speech" speechTimeout="{_attr(session.speech_wait)}" speechModel="phone_call" language="en-US" '
         'bargeIn="true" actionOnEmptyResult="true" timeout="5" method="POST" '
         f'action="{_attr(_url("turn", session))}" hints="{_attr(_HINTS)}">{_say(text)}</Gather>'
     )
@@ -936,8 +975,19 @@ async def handle_turn(
         return end_twiml(_SILENT_LINE)
     session.user_turns += 1
     session.turns.append({"role": "user", "text": text[:500]})
+    began = time.monotonic()
     say, nxt = await reply(session, ask=ask, now=when)
+    model_ms = session.last_model_ms
+    mark = time.monotonic()
     await voice_audio.render_within(say)
+    render_ms = int((time.monotonic() - mark) * 1000)
+    # Server-side share of the pause. The rest is Twilio finishing speech-to-text after
+    # the caller stops (speech_wait) and Twilio fetching or speaking the reply.
+    log.info(
+        "AI call turn timing: turn=%s wait=%s model_ms=%s tts_ms=%s server_ms=%s ok=%s",
+        session.user_turns, session.speech_wait, model_ms, render_ms,
+        int((time.monotonic() - began) * 1000), session.model_failures == 0,
+    )
     if nxt == "end":
         return end_twiml(say)
     return _response(_gather(say, session) + _say(_SILENT_LINE) + "<Hangup/>")
@@ -946,17 +996,35 @@ async def handle_turn(
 async def reply(session: AICall, ask=None, now: Optional[datetime] = None) -> Tuple[str, str]:
     """One assistant turn after the customer's latest line (already in turns)."""
     when = now or datetime.now(CHICAGO)
+    began = time.monotonic()
     try:
         decision = await (ask or ask_model)(session)
     except Exception as exc:  # noqa: BLE001
         log.warning("AI call decision failed: %s", type(exc).__name__)
         decision = None
+    session.last_model_ms = int((time.monotonic() - began) * 1000)
     say, nxt = decide(session, decision, when)
     session.turns.append({"role": "assistant", "text": say[:500]})
     return say, nxt
 
 
 # ---------------------------------------------------------------- placing the call
+async def current_speech_wait() -> str:
+    """The end-of-speech wait Ryan set in Settings: "auto" or "1".."5". Read once when a
+    call is placed, so a change applies to the next call and no turn waits on Airtable."""
+    from services.user_settings_service import get_user_settings_service, normalize_speech_wait
+
+    try:
+        svc = get_user_settings_service()
+        if svc is None:
+            return "auto"
+        settings = await asyncio.wait_for(svc.get(), 2.0)
+        return normalize_speech_wait((settings or {}).get("ai_call_speech_wait"))
+    except Exception as exc:  # noqa: BLE001 - a slow settings store never blocks a call
+        log.warning("AI call speech wait not read: %s", type(exc).__name__)
+        return "auto"
+
+
 async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[datetime] = None) -> Dict[str, Any]:
     """One Twilio call. Raises ValueError with a plain reason when refused."""
     from services.outbound_contact import config_error, from_number, lead_e164, owner_number, twilio_client
@@ -981,6 +1049,7 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
     if not _env("OPENAI_API_KEY"):
         raise ValueError("OPENAI_API_KEY is missing, so the assistant can't talk.")
     session = AICall(lead, to, test=test)
+    session.speech_wait = await current_speech_wait()
     busy = await asyncio.to_thread(fetch_busy)
     session.calendar_checked = busy is not None
     session.slots = candidate_slots(now or datetime.now(CHICAGO), busy)

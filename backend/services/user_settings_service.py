@@ -31,6 +31,9 @@ EDITABLE_KEYS = {
     # Follow-up drafts mention it only when it's filled in, so a draft
     # never claims a job that didn't happen.
     "recent_job_area",
+    # How long the AI closer waits after the caller stops talking before it answers.
+    # "auto" (Twilio ends speech at the first pause) or whole seconds 1-5.
+    "ai_call_speech_wait",
 }
 
 # Allowed email-provider modes for building compose URLs. Gmail's compose
@@ -52,7 +55,20 @@ DEFAULTS: Dict[str, Any] = {
     # readers parse it with _daily_target().
     "daily_outreach_target": "10",
     "recent_job_area": "",
+    "ai_call_speech_wait": "auto",
 }
+
+
+def normalize_speech_wait(value: Any) -> str:
+    """"auto" or "1".."5". Anything unreadable is "auto". Twilio takes whole seconds only."""
+    text = str(value if value is not None else "").strip().lower()
+    if text in ("", "auto"):
+        return "auto"
+    try:
+        n = float(text.rstrip("s").strip())
+    except ValueError:
+        return "auto"
+    return str(max(1, min(5, int(round(n)))))
 
 
 def _daily_target(settings: Dict[str, Any]) -> int:
@@ -99,6 +115,18 @@ def validate_patch(patch: Dict[str, Any]) -> Dict[str, Optional[str]]:
             if not 1 <= n <= 50:
                 raise ValueError("daily_outreach_target must be between 1 and 50")
             s = str(n)
+        if k == "ai_call_speech_wait":
+            low = s.lower()
+            if low in ("", "auto"):
+                s = "auto" if low else ""
+            else:
+                try:
+                    n = float(low.rstrip("s").strip())
+                except ValueError:
+                    raise ValueError("ai_call_speech_wait must be 'auto' or a number of seconds from 1 to 5")
+                if not 0.5 <= n <= 5:
+                    raise ValueError("ai_call_speech_wait must be 'auto' or between 1 and 5 seconds")
+                s = str(max(1, int(round(n))))
         clean[k] = s or None
     return clean
 

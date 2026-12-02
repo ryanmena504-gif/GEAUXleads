@@ -263,6 +263,103 @@ const DailyOutreachSection = () => {
   );
 };
 
+/**
+ * AI call pause — how long the AI closer waits after the caller stops talking
+ * before it answers. Twilio takes "auto" (answers at the first pause, fastest)
+ * or whole seconds. Read once when a call starts, so a change applies to the
+ * next call with no redeploy.
+ */
+const SPEECH_WAIT_CHOICES = [
+  { value: "auto", label: "Auto (fastest)" },
+  { value: "1", label: "1 second" },
+  { value: "2", label: "2 seconds" },
+  { value: "3", label: "3 seconds" },
+  { value: "4", label: "4 seconds" },
+  { value: "5", label: "5 seconds" },
+];
+
+const AiCallPauseSection = () => {
+  const [wait, setWait] = useState("auto");
+  const [current, setCurrent] = useState("auto");
+  const [persisted, setPersisted] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    api.getUserSettings().then((r) => {
+      const v = String(r?.settings?.ai_call_speech_wait || "auto");
+      setWait(v);
+      setCurrent(v);
+      setPersisted(r?.persisted !== false);
+      setLoaded(true);
+    }).catch(() => setLoaded(true));
+  }, []);
+
+  const label = (v) => (SPEECH_WAIT_CHOICES.find((c) => c.value === v) || SPEECH_WAIT_CHOICES[0]).label;
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const saved = await saveUserSettings({ ai_call_speech_wait: wait });
+      const v = String(saved?.ai_call_speech_wait || wait);
+      setCurrent(v);
+      toast.success("AI call pause saved. It applies to the next call.");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Save failed");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section data-testid="section-ai-call-pause">
+      <div className="mono text-[10px] uppercase tracking-widest text-neutral-500 mb-3 inline-flex items-center gap-1.5">
+        <Phone size={11} /> AI call pause
+      </div>
+      <div className="bh-surface rounded p-5 space-y-3">
+        <p className="text-[13px] text-[var(--bh-ink-2)]">
+          How long the AI closer waits after the caller stops talking before it answers.
+          Auto answers at the first pause, which is the quickest. A longer wait lets people
+          finish a thought but adds that many seconds before every reply. It applies to the
+          next call.
+        </p>
+        <div className="flex items-center gap-3 flex-wrap">
+          <select
+            value={wait}
+            onChange={(e) => setWait(e.target.value)}
+            disabled={!loaded}
+            data-testid="settings-ai-call-pause"
+            className="bh-input w-44"
+          >
+            {SPEECH_WAIT_CHOICES.map((c) => (
+              <option key={c.value} value={c.value}>{c.label}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={save}
+            disabled={saving || !loaded || wait === current}
+            data-testid="settings-ai-call-pause-save"
+            className="btn-gold inline-flex items-center gap-2 disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            {saving ? <RefreshCw size={13} className="animate-spin" /> : <Save size={13} />}
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <span className="text-[12px] text-[var(--bh-ink-mute)]" data-testid="settings-ai-call-pause-current">
+            Current: {label(current)}
+          </span>
+        </div>
+        {!persisted && (
+          <p className="text-[12px] text-amber-300/90">
+            Settings store isn&apos;t connected right now, so this won&apos;t stick yet.
+            Calls run on Auto until it is.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+};
+
 const Row = ({ icon: Icon, title, subtitle, right }) => (
   <div className="bh-surface rounded p-4 flex items-center gap-4">
     <div className="w-10 h-10 rounded bh-surface-2 flex items-center justify-center">
@@ -511,6 +608,8 @@ const Settings = () => {
         <SenderIdentitySection />
 
         <DailyOutreachSection />
+
+        <AiCallPauseSection />
 
         <section data-testid="section-playbooks">
           <div className="mono text-[10px] uppercase tracking-widest text-neutral-500 mb-3 inline-flex items-center gap-1.5">
