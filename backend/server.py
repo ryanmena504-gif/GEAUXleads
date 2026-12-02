@@ -3535,9 +3535,24 @@ async def twilio_ai_call_turn(request: Request):
     if params is None:
         return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
     try:
-        twiml = await ai.handle_turn(session, params.get("SpeechResult") or "")
+        twiml = await ai.start_turn(session, params.get("SpeechResult") or "")
     except Exception as exc:  # noqa: BLE001 - the person still hears a polite goodbye
         logger.warning("AI call turn failed: %s", type(exc).__name__)
+        twiml = ai.end_twiml(ai._FALLBACK_LINE)
+    return _xml(twiml)
+
+
+@api_router.post("/twilio/voice/ai-call/reply")
+async def twilio_ai_call_reply(request: Request):
+    """Where a filler redirects: the answer the model has been working on since /turn."""
+    from services import ai_call_service as ai
+    params, session = await _ai_call_params(request)
+    if params is None:
+        return JSONResponse(status_code=403, content={"ok": False, "error": "bad_signature"})
+    try:
+        twiml = await ai.finish_turn(session)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("AI call reply failed: %s", type(exc).__name__)
         twiml = ai.end_twiml(ai._FALLBACK_LINE)
     return _xml(twiml)
 
