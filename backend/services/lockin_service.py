@@ -3,8 +3,8 @@
 When a lead books a visit (the /book page, a text, or the AI closer), the app:
 
 1. texts a confirmation that asks for the job address and 2-3 photos of the space,
-2. logs the visit to the Jobs table (status "scheduled", date in the job name:
-   Jobs has no visit-date field and the app never adds fields),
+2. logs the visit to the Jobs table (status "scheduled", Visit Date = the day of the visit;
+   the job name still includes the time for humans),
 3. writes a `lockin_booked` line on the lead's Activity Log. All later state
    (what was sent, whether they said YES) is Activity Log markers too, so a
    restart or a second instance loses nothing,
@@ -113,11 +113,13 @@ def deposit_request_template(lead: Dict[str, Any], start: Optional[datetime] = N
     when = f" for {when_label(start)}" if start else ""
     amount = (amount_text or "").strip() or DEPOSIT_PLACEHOLDER
     pay = _pay_line() or "Venmo or Cash App (Ryan will send you the details)."
-    return (
+    text = (
         f"{hi}thanks for choosing The Shirtless Handyman! To lock in your start date{when}, "
-        f"a 50% deposit of {amount} is due via Venmo or Cash App. {pay} "
-        "Please put your name and address in the note. The rest is due when the work is done."
-    ).replace("  ", " ")
+        f"a 50% deposit of {amount} is due via Venmo or Cash App. {pay}"
+    )
+    if "name and address" not in text.lower():
+        text += " Please put your name and address in the note."
+    return (text + " The rest is due when the work is done.").replace("  ", " ")
 
 
 def deposit_text_ready(text: str) -> Optional[str]:
@@ -249,8 +251,25 @@ def _mark(svc: Any, lead_id: str, kind: str, slot: datetime, extra: str = "") ->
             log.warning("Lock-in marker %s not written: %s", kind, type(exc).__name__)
 
 
+def job_fields(lead: Dict[str, Any], slot: datetime, source: str) -> Dict[str, Any]:
+    """Jobs fields for a booked visit. Name is unchanged; Visit Date holds the day."""
+    from services import ai_call_service as ai
+
+    who = first_name(lead) or str(lead.get("decision_maker") or lead.get("contact_name") or "Lead")[:40]
+    fields: Dict[str, Any] = {
+        ai.F_JOB_NAME: f"{who} - walkthrough {short_label(slot)} (booked {source})"[:250],
+        ai.F_JOB_SOURCE: "other" if source == "book" else "phone/text",
+        ai.F_JOB_STATUS: "scheduled",
+        ai.F_JOB_TYPE: "other",
+        ai.F_JOB_VISIT_DATE: slot.astimezone(CHICAGO).date().isoformat(),
+    }
+    if str(lead.get("id") or "").startswith("rec"):
+        fields[ai.F_JOB_LEAD] = [lead["id"]]
+    return fields
+
+
 def create_job_row(lead: Dict[str, Any], slot: datetime, source: str) -> Optional[str]:
-    """Jobs row, status scheduled. The visit date is in the name (no date field exists)."""
+    """Jobs row, status scheduled, with Visit Date set."""
     if os.environ.get("AIRTABLE_ENABLED", "").lower() != "true":
         return None
     key = (os.environ.get("AIRTABLE_API_KEY") or "").strip()
@@ -260,15 +279,7 @@ def create_job_row(lead: Dict[str, Any], slot: datetime, source: str) -> Optiona
     from services import ai_call_service as ai
     from services.airtable_client import make_api
 
-    who = first_name(lead) or str(lead.get("decision_maker") or lead.get("contact_name") or "Lead")[:40]
-    fields: Dict[str, Any] = {
-        ai.F_JOB_NAME: f"{who} - walkthrough {short_label(slot)} (booked {source})"[:250],
-        ai.F_JOB_SOURCE: "other" if source == "book" else "phone/text",
-        ai.F_JOB_STATUS: "scheduled",
-        ai.F_JOB_TYPE: "other",
-    }
-    if str(lead.get("id") or "").startswith("rec"):
-        fields[ai.F_JOB_LEAD] = [lead["id"]]
+    fields = job_fields(lead, slot, source)
     try:
         rec = make_api(key).table(base, ai.JOBS_TABLE).create(fields, typecast=False)
     except Exception as exc:  # noqa: BLE001

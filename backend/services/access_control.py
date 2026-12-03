@@ -16,8 +16,11 @@ from typing import Optional
 
 APP_PASSWORD_ENV = "APP_PASSWORD"
 CRON_SECRET_ENV = "WEBHOOK_CRON_SECRET"
+LOCKIN_SECRET_ENV = "LOCKIN_WEBHOOK_SECRET"
 APP_PASSWORD_HEADER = "x-app-password"
 CRON_SECRET_HEADER = "x-cron-secret"
+LOCKIN_SECRET_HEADER = "x-lockin-secret"
+LOCKIN_BOOKED_PATH = "/api/lockin/booked"
 # EventSource cannot set a header. Only the live-update stream accepts this.
 STREAM_QUERY_PARAM = "access_key"
 
@@ -151,3 +154,23 @@ def is_open_path(path: str) -> bool:
 
 def is_twilio_signed_path(path: str) -> bool:
     return path.rstrip("/") in TWILIO_SIGNED_PATHS
+
+def lockin_secret() -> str:
+    return (os.environ.get(LOCKIN_SECRET_ENV) or "").strip()
+
+
+def presented_lockin_secret(headers) -> str:
+    return (headers.get(LOCKIN_SECRET_HEADER) or "").strip()
+
+
+def is_lockin_booked_path(path: str) -> bool:
+    return path.rstrip("/") == LOCKIN_BOOKED_PATH
+
+
+def lockin_webhook_ok(headers) -> bool:
+    """True when the website (or any caller) sent the shared lock-in secret.
+
+    The secret is only accepted on POST /api/lockin/booked, so it cannot
+    unlock the rest of the API. A missing server secret never matches.
+    """
+    return secret_equal(presented_lockin_secret(headers), lockin_secret())

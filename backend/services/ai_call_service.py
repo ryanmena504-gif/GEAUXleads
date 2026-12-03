@@ -65,6 +65,7 @@ F_JOB_SOURCE = "fldJjx6jHrHKrscMK"
 F_JOB_TYPE = "fldgceCZ0lWzykUSw"
 F_JOB_SQFT = "fldxUBSqcEKmJHUQV"
 F_JOB_STATUS = "fldmor27k5gYCLDBn"
+F_JOB_VISIT_DATE = "fldrH81kC8y809LT8"
 JOB_TYPE_CHOICE = {
     "tub_to_shower": "tub-to-shower",
     "full_bath": "full bath",
@@ -1588,6 +1589,8 @@ def _create_job(session: AICall, when: datetime) -> Optional[str]:
     }
     if session.lead_id.startswith("rec"):
         fields[F_JOB_LEAD] = [session.lead_id]
+    if session.visit_at:
+        fields[F_JOB_VISIT_DATE] = session.visit_at.astimezone(CHICAGO).date().isoformat()
     if session.sqft:
         fields[F_JOB_SQFT] = round(float(session.sqft), 1)
     price_field = _env("AI_CALL_JOBS_PRICE_FIELD")
