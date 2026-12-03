@@ -211,7 +211,12 @@ action is one of: ask, quote, counter, accept, visit, book_visit, callback, huma
 _sessions: Dict[str, "AICall"] = {}
 _by_sid: Dict[str, str] = {}
 _recent: Dict[str, datetime] = {}
+_placed: List[datetime] = []  # every real outbound AI call this process placed (pacing)
 _lock = threading.Lock()
+
+# Pacing: automatic AI calls go one at a time with real spacing. There is no wave mode.
+DEFAULT_MIN_GAP_MIN = 15
+DEFAULT_DAILY_CAP = 5
 
 
 # ---------------------------------------------------------------- settings
@@ -277,6 +282,80 @@ def _ai_calls_on_lead(lead: Dict[str, Any]) -> List[datetime]:
     return stamps
 
 
+_PROJECT_WORDS = (
+    "shower", "bath", "tub", "tile", "plaster", "microcement", "tadelakt", "floor", "wall", "remodel",
+    "renovat", "kitchen", "counter", "vanity", "walkthrough", "estimate", "quote", "repair", "refinish",
+    "waterproof", "leak",
+)
+_CALLBACK_WORDS = (
+    "call me back", "call back", "callback:", "asked for a call", "wants a call", "call me", "give me a call",
+)
+_DNC_WORDS = ("do not contact", "do not call", "don't call", "dont call", "sms_opt_out", "do_not_contact")
+
+
+def _text_bodies(lead: Dict[str, Any]) -> List[str]:
+    """What the person themselves texted: the line(s) after 'Text from ... CT.' in the notes."""
+    out: List[str] = []
+    lines = str(lead.get("notes") or "").splitlines()
+    for i, line in enumerate(lines):
+        if line.lower().startswith("text from "):
+            for body in lines[i + 1:i + 4]:
+                body = body.strip()
+                if not body or body.lower().startswith(("photo:", "text from ", "inbound call", "ai follow-up")):
+                    break
+                out.append(body.lower())
+    return out
+
+
+def stated_project(lead: Dict[str, Any]) -> bool:
+    """True when the person told us what they want, or asked for a call back.
+
+    Someone who only rang and hung up, or only sent a bare photo, has not stated a
+    project: they get a text asking, not a call.
+    """
+    notes = str(lead.get("notes") or "")
+    if re.search(r"(?mi)^\s*project:\s*(?!texted the shop|inbound|none|unknown)\S", notes):
+        return True
+    if re.search(r"(?mi)^\s*callback:\s*\S", notes):
+        return True
+    opp = str(lead.get("opportunity_type") or "").strip().lower()
+    if opp and opp not in {"unknown", "other", "none", "inbound call", "inbound phone call"}:
+        return True
+    blob = _blob(lead)
+    if any(word in blob for word in _CALLBACK_WORDS):
+        return True
+    if re.search(r"(?:called|texted|asked|wrote|emailed) (?:us |ryan |the shop )?(?:about|for|re:)\s+\S", blob):
+        return True
+    for body in _text_bodies(lead):
+        if any(word in body for word in _PROJECT_WORDS) or any(word in body for word in _CALLBACK_WORDS):
+            return True
+    return False
+
+
+def _pacing_reason(now: datetime) -> Optional[str]:
+    """One call at a time, spaced out, small daily cap. Per process; resets on deploy."""
+    try:
+        gap = max(1, int(_env("AI_CALL_MIN_GAP_MIN", str(DEFAULT_MIN_GAP_MIN))))
+    except ValueError:
+        gap = DEFAULT_MIN_GAP_MIN
+    try:
+        cap = max(1, int(_env("AI_CALL_DAILY_CAP", str(DEFAULT_DAILY_CAP))))
+    except ValueError:
+        cap = DEFAULT_DAILY_CAP
+    with _lock:
+        placed = list(_placed)
+    today = [t for t in placed if t.astimezone(CHICAGO).date() == now.astimezone(CHICAGO).date()]
+    if len(today) >= cap:
+        return f"daily AI call limit reached ({cap})"
+    if placed:
+        last = max(placed)
+        wait = timedelta(minutes=gap) - (now - last)
+        if wait > timedelta(0):
+            mins = int(wait.total_seconds() // 60) + 1
+            return f"another AI call went out recently; one at a time, next one allowed in about {mins} min"
+    return None
+
+
 def refusal(lead: Dict[str, Any], now: Optional[datetime] = None) -> Optional[str]:
     """Why we must not AI-call this lead, or None."""
     from services.outbound_contact import (
@@ -290,8 +369,16 @@ def refusal(lead: Dict[str, Any], now: Optional[datetime] = None) -> Optional[st
     refused = opt_out_message(lead)
     if refused:
         return refused
+    if any(word in _blob(lead) for word in _DNC_WORDS):
+        return "this lead is marked do not contact / do not call"
+    from services.phone_secretary_service import non_lead_digits, owner_digits, caller_digits
+    digits = caller_digits(lead_e164(lead))
+    if digits and (digits in non_lead_digits() or digits in owner_digits()):
+        return "this number is on the non-lead / owner list"
     if not contacted_us_first(lead):
         return "this lead never contacted us first (no inbound call, text, or reply on file)"
+    if not stated_project(lead):
+        return "no stated project or call-back request on file; send a text asking what they need instead of calling"
     if is_public_record_lead(lead) and not has_consent(lead) and not any(
         marker in _blob(lead) for marker in ("inbound_call", "inbound_sms", "text from ")
     ):
@@ -308,7 +395,7 @@ def refusal(lead: Dict[str, Any], now: Optional[datetime] = None) -> Optional[st
         return "already AI-called twice"
     if any(when - stamp < timedelta(hours=24) for stamp in calls):
         return "already AI-called in the last 24 hours"
-    return None
+    return _pacing_reason(when)
 
 
 # ---------------------------------------------------------------- session
@@ -379,6 +466,7 @@ def reset_state() -> None:
         _sessions.clear()
         _by_sid.clear()
         _recent.clear()
+        _placed.clear()
 
 
 def get_session(token: str) -> Optional[AICall]:
@@ -1287,6 +1375,8 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
             _by_sid[session.sid] = session.token
         if session.lead_id and not test:
             _recent[session.lead_id] = now or datetime.now(CHICAGO)
+        if not test:
+            _placed.append(now or datetime.now(CHICAGO))
     log.info("AI call placed lead=%s test=%s sid=%s", session.lead_id or "-", test, session.sid)
     return {"ok": True, "call_sid": session.sid, "test": test, "calendar_checked": session.calendar_checked,
             "engine": session.engine}

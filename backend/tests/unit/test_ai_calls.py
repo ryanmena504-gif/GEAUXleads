@@ -157,8 +157,41 @@ def test_only_people_who_contacted_us_first(env):
     cold = {"id": "recB", "contact_phone": "5045550199", "source": "NOLA permits public record",
             "notes": "Permit 24-1234", "activity_log_raw": ""}
     assert "never contacted us first" in ai.refusal(cold, NOW)
-    texted = dict(cold, notes="Text from (504) 555-0199 at 9:00 AM CT.\nPhoto: https://x")
+    texted = dict(cold, notes="Text from (504) 555-0199 at 9:00 AM CT.\nI want my tub turned into a shower\nPhoto: https://x")
     assert ai.refusal(texted, NOW) is None
+    bare_photo = dict(cold, notes="Text from (504) 555-0199 at 9:00 AM CT.\nPhoto: https://x")
+    assert "stated project" in ai.refusal(bare_photo, NOW)
+
+
+def test_caller_with_no_stated_project_gets_a_text_not_a_call(env):
+    rang_only = {"id": "recC", "contact_phone": "5045550177", "opportunity_type": "",
+                 "source": "Inbound call", "signal_found": "Inbound phone call",
+                 "activity_log_raw": "2026-12-03T09:00:00-06:00 | inbound_call | Hung up before speaking",
+                 "notes": "Inbound call 9:00 AM CT from (504) 555-0177.\nHung up before speaking (4s)"}
+    assert "stated project" in ai.refusal(rang_only, NOW)
+    asked = dict(rang_only, notes=rang_only["notes"] + "\nCallback: after 3pm")
+    assert ai.refusal(asked, NOW) is None
+    with_project = dict(rang_only, notes=rang_only["notes"] + "\nProject: tub to shower")
+    assert ai.refusal(with_project, NOW) is None
+    placeholder = dict(rang_only, notes=rang_only["notes"] + "\nProject: texted the shop")
+    assert "stated project" in ai.refusal(placeholder, NOW)
+
+
+def test_do_not_contact_and_non_lead_numbers_are_never_called(env, monkeypatch):
+    dnc = dict(INBOUND_LEAD, notes="Inbound call.\nMarked Do Not Contact: Yelp ad rep")
+    assert "do not" in ai.refusal(dnc, NOW).lower()
+    monkeypatch.setenv("MISSED_CALL_SKIP_CONFIRMATION", "5045550142")
+    assert "non-lead" in ai.refusal(INBOUND_LEAD, NOW)
+
+
+def test_calls_are_paced_one_at_a_time_with_a_daily_cap(env, monkeypatch):
+    from datetime import timedelta
+    ai._placed.append(NOW - timedelta(minutes=3))
+    assert "one at a time" in ai.refusal(INBOUND_LEAD, NOW)
+    assert ai.refusal(INBOUND_LEAD, NOW + timedelta(minutes=20)) is None
+    ai._placed[:] = [NOW - timedelta(hours=1, minutes=i) for i in range(5)]
+    monkeypatch.setenv("AI_CALL_DAILY_CAP", "5")
+    assert "daily AI call limit" in ai.refusal(INBOUND_LEAD, NOW + timedelta(minutes=30))
 
 
 def test_opt_out_window_and_repeat_limits(env):
