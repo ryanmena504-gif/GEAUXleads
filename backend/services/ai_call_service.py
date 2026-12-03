@@ -1605,8 +1605,23 @@ async def finalize(
     if body and session.outcome != "opted out" and not opt_out_message(session.lead) and session.to:
         from services.phone_secretary_service import send_caller_sms
 
-        texted = (send_customer or send_caller_sms)(session.to, body)
+        lead_ref = session.lead_id or ""
+        sender = send_customer or (
+            lambda to, text: send_caller_sms(to, text, lead_id=lead_ref, label=f"AI call follow-up text ({session.outcome})")
+        )
+        texted = sender(session.to, body)
         wrote.append("customer texted" if texted else "customer text FAILED")
+
+    if not session.test:
+        from services.send_log import log_send
+
+        log_send(
+            channel="call", to=session.to, name=session.name or "", lead_id=session.lead_id or "",
+            label=f"AI call: {session.outcome}" + (f" ({session.duration}s)" if session.duration else ""),
+            kind="lead follow-up", sent_at=when,
+            next_step={"closed": "Deposit request and start date", "walkthrough booked": "Confirm address and photos",
+                       "voicemail": "Text sent; wait for a reply"}.get(session.outcome, "Wait for a reply."),
+        )
 
     from services.missed_call_service import plain_text, send_sms
 
