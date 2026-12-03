@@ -58,6 +58,10 @@ def send_text(lead: Dict[str, Any], body: str) -> Dict[str, str]:
     if not sid:
         raise contact.ProviderError("Twilio did not send the text.")
     log.info("Outbound SMS placed lead=%s sid=%s", lead.get("id"), sid)
+    from services.send_log import log_send
+
+    log_send(channel="sms", to=destination, label=f"Text sent from the app: {text[:140]}",
+             lead_id=str(lead.get("id") or ""), sid=sid, kind="lead follow-up")
     return {"sid": sid, "status": status, "body": text}
 
 
@@ -112,7 +116,9 @@ def handle_inbound(
     if digits and is_help(body) and not media:
         # HELP / INFO: who we are and how to stop. Not forwarded to Ryan.
         try:
-            (reply or send_caller_sms)("+1" + digits, _TF_HELP_TEXT)
+            (reply or (lambda to, text: send_caller_sms(to, text, label="Auto-reply to HELP")))(
+                "+1" + digits, _TF_HELP_TEXT
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("HELP reply failed: %s", type(exc).__name__)
         log.info("Inbound SMS action=help")

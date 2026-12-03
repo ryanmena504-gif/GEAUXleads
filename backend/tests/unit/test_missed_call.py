@@ -307,7 +307,7 @@ def test_route_needs_no_password_but_a_valid_twilio_signature(client, monkeypatc
     monkeypatch.setattr(secretary, "arm_status_callback", lambda call_sid: None)
     caller_texts = []
     monkeypatch.setattr(
-        secretary, "send_caller_sms", lambda to, body: caller_texts.append((to, body)) or "SMc",
+        secretary, "send_caller_sms", lambda to, body, **kw: caller_texts.append((to, body)) or "SMc",
     )
 
     ok = client.post("/api/twilio/voice/missed-call", data=params,

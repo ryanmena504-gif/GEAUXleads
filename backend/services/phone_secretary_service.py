@@ -846,7 +846,7 @@ def ryan_detail(session: CallSession) -> str:
     return "\n".join(parts)
 
 
-def send_caller_sms(to_e164: str, body: str) -> Optional[str]:
+def send_caller_sms(to_e164: str, body: str, *, lead_id: str = "", label: str = "Auto-text") -> Optional[str]:
     """One confirmation text, sent right now from the shop number.
 
     A Twilio Messaging Service can hold a message for its quiet-hours window
@@ -874,7 +874,12 @@ def send_caller_sms(to_e164: str, body: str) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001 - log and stop, never retry
         log.warning("Caller confirmation SMS failed: %s", type(exc).__name__)
         return None
-    return getattr(msg, "sid", None) or None
+    sid = getattr(msg, "sid", None) or None
+    if sid:
+        from services.send_log import log_send
+
+        log_send(channel="sms", to=to_e164, label=f"{label}: {text[:140]}", lead_id=lead_id or "", sid=sid)
+    return sid
 
 
 def arm_status_callback(call_sid: str) -> None:
@@ -1192,7 +1197,10 @@ async def finalize(
         text_line = f"No text sent ({caller_sms})"
     else:
         body = caller_body(session)
-        caller_sender = send_caller or send_caller_sms
+        lead_ref = session.lead_id or ""
+        caller_sender = send_caller or (
+            lambda to, text: send_caller_sms(to, text, lead_id=lead_ref, label="Missed-call auto-text")
+        )
         sid = caller_sender("+1" + session.digits, body)
         caller_sms = sid or "failed"
         text_line = "Text sent" if sid else "Text FAILED"
@@ -1410,7 +1418,10 @@ def text_first_followup(
         return None
     with _lock:
         _followups[digits] = when
-    sid = (send_caller or send_caller_sms)("+1" + digits, followup_text(missing))
+    sender = send_caller or (
+        lambda to, text: send_caller_sms(to, text, lead_id=str(lead_id or ""), label="Text-first follow-up")
+    )
+    sid = sender("+1" + digits, followup_text(missing))
     if svc is not None and lead_id:
         _write_activity(svc, str(lead_id), "sms", f"{_FOLLOWUP_MARKER} {when.isoformat()} asked: {','.join(missing)}")
     return sid
