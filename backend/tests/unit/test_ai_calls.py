@@ -44,6 +44,19 @@ INBOUND_LEAD = {
 }
 
 
+def no_spoken_price(text: str) -> bool:
+    """Spoken lines must not contain exact dollar figures or per-sq-ft rates."""
+    import re
+    t = text or ""
+    if "$" in t:
+        return False
+    if re.search(r"\b\d{1,3},\d{3}\b", t):
+        return False
+    if re.search(r"per\s*(?:sq\.?|square)\s*f", t, re.I):
+        return False
+    return True
+
+
 class Journal:
     def __init__(self, leads):
         self.leads = {lead["id"]: dict(lead) for lead in leads}
@@ -187,13 +200,17 @@ def test_quote_counter_floor_and_close(env):
         return out
 
     said = run(go())
-    assert "$3,000" in said[0][0]
-    assert "$2,500" in said[1][0] and "1,500" not in said[1][0]  # model's number thrown away
-    assert "$2,000" in said[2][0]
-    assert "best Ryan can do" in said[3][0] and "$2,000" in said[3][0]
+    assert "few-thousand range" in said[0][0] and "walkthrough" in said[0][0].lower()
+    assert "few-thousand range" in said[1][0] and "1,500" not in said[1][0]  # model's number thrown away
+    # Floor and further counters still have no spoken figures; internals keep stepping down.
+    assert no_spoken_price(said[2][0]) and "walkthrough" in said[2][0].lower()
+    assert no_spoken_price(said[3][0]) and "walkthrough" in said[3][0].lower()
+    assert session.last_offer == 2000
     assert session.agreed_price == 2000 and session.outcome == "closed"
     assert "walkthrough" in said[4][0] and "or" in said[4][0]
+    assert no_spoken_price(said[4][0])
     assert session.visit_slot and session.visit_slot in said[5][0]
+    assert all(no_spoken_price(turn[0]) for turn in said)
 
 
 def test_customer_offer_inside_range_is_taken(env):
@@ -206,7 +223,8 @@ def test_customer_offer_inside_range_is_taken(env):
         return await ai.reply(session, ask=scripted({"action": "counter", "customer_offer": "3,420"}), now=NOW)
 
     say, _ = run(go())
-    assert session.agreed_price == 3400 and "$3,400" in say
+    assert session.agreed_price == 3400
+    assert "walkthrough" in say.lower() and no_spoken_price(say)
 
 
 def test_no_price_book_means_walkthrough_not_a_number(env, monkeypatch):
@@ -353,20 +371,20 @@ def test_speech_wait_setting_is_validated_and_read_at_call_start(env, monkeypatc
 def test_turn_logs_timing(env, caplog):
     import logging
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.greeted = True
     with caplog.at_level(logging.INFO, logger="bloodhound.ai_call"):
         run(ai.handle_turn(session, "Tub to shower please", ask=scripted({"action": "ask", "say": "Sure."}), now=NOW))
     assert any("AI call turn timing" in r.getMessage() and "model_ms=" in r.getMessage() for r in caplog.records)
 
 
-def test_answer_twiml_speaks_first_and_listens(env):
+def test_answer_twiml_listens_quietly_first(env):
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
     xml = ai.answer_twiml(session)
     root = ElementTree.fromstring(xml)
     gather = root.find("Gather")
     assert gather is not None and gather.get("input") == "speech"
-    first = list(gather)[0]
-    assert first.tag in {"Say", "Play"}
-    assert "Ryan's assistant" in (first.text or "") or first.tag == "Play"
+    assert gather.get("timeout") == "7"
+    assert list(gather) == []  # no greeting on pickup; we wait for them to answer
     assert "t=" + session.token in gather.get("action")
 
 
@@ -466,9 +484,9 @@ def test_price_question_after_quote_does_not_discount(env):
         return first, second
 
     first, second = run(go())
-    assert "$3,000" in first and "$2,500" not in second
-    assert "$3,000" in second
-    assert session.last_offer == 3000
+    assert "few-thousand range" in first and no_spoken_price(first)
+    assert "few-thousand range" in second and no_spoken_price(second)
+    assert session.last_offer == 3000  # stayed on the opening offer; no discount
 
 
 def test_unknown_size_books_a_walkthrough(env):
@@ -540,10 +558,10 @@ def test_invented_offer_is_ignored_and_lowest_goes_to_floor(env):
 
     mid, low = run(go())
     assert session.agreed_price is None
-    assert "$2,500" in mid and "1,200" not in mid
+    assert "few-thousand range" in mid and "1,200" not in mid and no_spoken_price(mid)
     # 2500 was invented on "what's the lowest?" and must not become the close
     assert session.last_offer == 2000
-    assert "best Ryan can do" in low and "$2,000" in low
+    assert "walkthrough" in low.lower() and no_spoken_price(low)
     assert "Perfect, so that's $2,500" not in low
 
 
@@ -567,13 +585,10 @@ def test_lets_do_it_closes_at_the_quoted_price(env):
     first, close = run(go())
     assert session.outcome == "closed"
     assert session.agreed_price == session.last_offer
-    assert session.agreed_price and "$" + format(session.agreed_price, ",") in close
+    assert no_spoken_price(first) and no_spoken_price(close)
     assert "walkthrough" in close.lower()
-    dep = int(round(session.agreed_price * 0.25))
-    bal = session.agreed_price - dep
-    assert f"25% deposit (${dep:,}) to start the job and get materials ordered" in close
-    assert f"remaining 75% (${bal:,}) when it's done" in close
-    assert "lock in" not in close.lower() and "spot" not in close.lower()
+    assert "exact number" in close.lower() or "walkthrough" in close.lower()
+    assert "25% deposit" not in close and "lock in" not in close.lower() and "spot" not in close.lower()
 
 
 def test_spoken_amounts_ignore_square_feet_and_parse_thousands(env):
@@ -763,6 +778,7 @@ def test_prompt_is_short_and_keeps_the_guardrails(env):
 
 def test_filler_plays_at_once_and_the_model_runs_behind_it(env):
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.greeted = True
     started = {"n": 0}
 
     async def go():
@@ -809,6 +825,7 @@ def test_no_filler_when_it_would_sound_wrong(env, text):
 
 def test_no_filler_means_the_answer_comes_back_inline(env):
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.greeted = True
     xml = run(ai.start_turn(session, "stop calling me", ask=scripted({"action": "optout"}), now=NOW))
     root = ElementTree.fromstring(xml)
     assert root.find("Redirect") is None and session.outcome == "opted out"
@@ -817,6 +834,7 @@ def test_no_filler_means_the_answer_comes_back_inline(env):
 def test_filler_can_be_switched_off(env, monkeypatch):
     monkeypatch.setenv("AI_CALL_FILLER", "off")
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.greeted = True
     xml = run(ai.start_turn(session, "I want a new shower", ask=scripted({"action": "ask", "say": "Which one?"}), now=NOW))
     assert ElementTree.fromstring(xml).find("Redirect") is None
 
@@ -851,3 +869,52 @@ def test_stalled_reply_ends_politely(env, monkeypatch):
 def test_reply_route_is_signed_not_password_gated():
     from services.access_control import is_twilio_signed_path
     assert is_twilio_signed_path("/api/twilio/voice/ai-call/reply")
+
+
+def test_classic_answer_listens_quietly_for_seven_seconds(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = ai.answer_twiml(session)
+    assert 'timeout="7"' in xml and "<Gather" in xml
+    assert session.greeted is False and session.turns == []
+    assert "<Say" not in xml.split("<Gather")[0]
+
+
+def test_classic_first_words_get_only_the_intro(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = run(ai.handle_turn(session, "Yeah?", ask=scripted({"action": "ask", "say": "Should not be said."}), now=NOW))
+    assert "is this Jane?" in xml and "Shirtless Handyman" in xml
+    assert "Should not be said" not in xml
+    assert session.greeted is True and session.user_turns == 1
+
+
+def test_classic_silence_gets_a_soft_name_check(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    xml = run(ai.handle_turn(session, "", ask=scripted({"action": "ask", "say": "Should not be said."}), now=NOW))
+    assert "Hi, is this Jane?" in xml and "Shirtless Handyman" not in xml
+    assert "Should not be said" not in xml
+    assert session.greeted is True and session.user_turns == 0
+
+
+def test_machine_is_hung_up_without_a_voicemail(env, monkeypatch):
+    updates = []
+
+    class FakeCall:
+        def update(self, **kw):
+            updates.append(kw)
+
+    class FakeClient:
+        def calls(self, sid):
+            return FakeCall()
+
+    monkeypatch.setattr("services.outbound_contact.twilio_client", lambda: FakeClient())
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    session.sid = "CAmachine"
+    ai.handle_amd(session, {"AnsweredBy": "machine_end_beep", "CallSid": "CAmachine"})
+    assert session.outcome == "voicemail" and session.answered_by == "machine_end_beep"
+    assert updates and "<Hangup/>" in updates[0]["twiml"]
+    assert ai._VOICEMAIL_LINE not in updates[0]["twiml"]
+    updates.clear()
+    human = ai.AICall(INBOUND_LEAD, "+15045550142")
+    human.sid = "CAhuman"
+    ai.handle_amd(human, {"AnsweredBy": "human"})
+    assert updates == [] and human.outcome == "in progress"

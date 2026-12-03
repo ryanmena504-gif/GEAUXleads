@@ -18,8 +18,12 @@ Guardrails, all enforced in code (the model cannot override them):
     model writes on its own is thrown away.
   * Says it is Ryan's assistant, and admits it is an AI assistant if asked.
     Never claims to be Ryan. Never claims licensed or insured beyond the truth.
-  * Opening line is rendered before dialing, so the person hears it the
-    instant they pick up (answering-machine detection runs async).
+  * On outbound calls the assistant stays quiet until the callee answers
+    (any first words). After that utterance ends it gives a short intro.
+    If nobody speaks for about 7 seconds it offers a soft "Hi, is this {name}?"
+    A machine or voicemail is hung up on; we do not leave a message.
+  * Spoken lines never include an exact dollar amount or a per-square-foot
+    rate: only a vague ballpark, then a free walkthrough where Ryan prices it.
   * One try per paid call (Twilio, OpenAI, Square). Nothing is retried.
 
 After the call: Leads gets the outcome and transcript, a Jobs row is added
@@ -94,7 +98,9 @@ _GOODBYE_LINE = "Thanks so much. Have a great day!"
 _MONEY = re.compile(
     r"\$\s?\d|\b\d[\d,.]*\s*(?:k\b|grand\b|dollars?\b|bucks\b)|"
     r"\b(?:one|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty)\s+"
-    r"(?:thousand|hundred)\b",
+    r"(?:thousand|hundred)\b|"
+    r"\b\d[\d,.]*\s*(?:per|a|an)\s*(?:sq\.?|square)\s*f|"
+    r"\bper[- ]square[- ]foot\b",
     re.I,
 )
 _LICENSE_LIE = re.compile(
@@ -180,15 +186,15 @@ Voice: warm, relaxed, New Orleans. ONE short sentence, two at most, under 25 wor
 
 Flow:
 1. Learn the job type and rough size (square feet or dimensions). A standard tub or shower alcove is fine for package jobs.
-2. Once the job type is known, action "quote" (the system says the price).
+2. Once the job type is known, action "quote" (the system gives a vague ballpark and offers a free walkthrough; Ryan gives the exact number there).
 3. They push back or name a number: "counter", with their number in customer_offer (only a number they actually said).
-4. They agree to the price just quoted ("let's do it", "that works"): "accept".
+4. They agree ("let's do it", "that works"): "accept".
 5. Can't be sized, unusual, they want Ryan to see it first, or the price doesn't work after a counter: "visit".
 6. They pick a walkthrough time: "book_visit", slot 0 or 1.
 7. Wants Ryan himself: "human" (say Ryan will call, don't schedule). Not interested: "decline". Stop calling: "optout". Call later: "callback". Done: "goodbye".
 
 Rules:
-- NEVER say a dollar amount or price. The system does.
+- NEVER say a dollar amount, a per-square-foot rate, or any exact price. The system only gives a vague ballpark and steers to a free walkthrough.
 - Licensing or insurance: say exactly "Ryan holds a Louisiana business license, and his city license and insurance are in progress right now." Never say licensed and insured.
 - Not included: plumbing by a licensed plumber, glass, fixtures, haul-off. Ryan does a quick walkthrough first; hidden damage is quoted separately.
 - A deposit only starts the job and buys materials; the rest is due when the work is done. Never say it holds a spot or a walkthrough, and never ask for one just to book a walkthrough.
@@ -333,7 +339,8 @@ class AICall:
         self.filler = ""
         self.speech_wait = "auto"
         self.engine = "classic"  # "relay" = ConversationRelay, set when the call is placed
-        self.relay_connected = False  # Gather speechTimeout for this call, from Settings
+        self.relay_connected = False
+        self.greeted = False  # outbound: wait until they answer (or ~7s) before speaking
         self.model_failures = 0  # consecutive turns where the model gave nothing usable
         self.answered_by = ""
         self.finalized = False
@@ -494,13 +501,32 @@ def money(value: int) -> str:
     return f"${int(value):,}"
 
 
-def opening_line(session: AICall) -> str:
-    hi = f"Hi {session.name}!" if session.name else "Hi there!"
-    about = f"about your {session.project}" if session.project else "about your project"
-    return (
-        f"{hi} This is Ryan's assistant at The Shirtless Handyman. "
-        f"You reached out to us {about}. Do you have a quick minute?"
-    )
+def opening_line(session: AICall, *, soft: bool = False) -> str:
+    """Short outbound intro. `soft` is the 7-second no-answer fallback: just the name check."""
+    if session.name and soft:
+        return f"Hi, is this {session.name}?"
+    if session.name:
+        return f"Hi, is this {session.name}? This is Ryan's assistant with The Shirtless Handyman."
+    return "Hi, this is Ryan's assistant with The Shirtless Handyman."
+
+
+def mark_greeted(session: AICall, *, soft: bool = False) -> str:
+    """Record the opening once and return it. Safe to call again (returns "" if already greeted)."""
+    if session.greeted:
+        return ""
+    session.greeted = True
+    line = opening_line(session, soft=soft)
+    session.turns.append({"role": "assistant", "text": line})
+    return line
+
+
+def ballpark_phrase(price: int) -> str:
+    """Vague spoken range. Never an exact figure or a per-square-foot rate."""
+    if int(price) < 1000:
+        return "usually in the hundreds"
+    if int(price) < 5000:
+        return "usually in the few-thousand range"
+    return "usually in the several-thousand range"
 
 
 def fixed_lines() -> List[str]:
@@ -516,25 +542,26 @@ def _excl(session: AICall) -> str:
 
 def _quote_line(session: AICall, price: int, rng: Dict[str, Any], first: bool) -> str:
     label = rng["label"]
-    job = (session.book or {}).get("jobs", {}).get(session.job_type, {})
-    size_note = ""
-    if job.get("kind") == pricing.PACKAGE and not session.sqft and job.get("cap_sqft"):
-        size_note = f" That's for a standard size, up to about {int(job['cap_sqft'])} square feet of finish."
     perk = ""
     if pricing.heating_perk(session.book, session.job_type, session.sqft):
         perk = " He can usually include underfloor heating at no extra charge, and he'll confirm that at the walkthrough."
+    ballpark = ballpark_phrase(price)
     if first:
         return (
-            f"For a {label} like that, Ryan's price is {money(price)}, labor and materials.{size_note}"
-            f" That doesn't include {_excl(session)}.{perk} How does that sound?"
+            f"For a {label} like that, it's {ballpark}, labor and materials. "
+            f"Ryan gives the exact number after a free walkthrough. That doesn't include {_excl(session)}.{perk} "
+            "Want to set up a time for him to come see it?"
         )
-    return f"I talked it over with Ryan's numbers, and I can do {money(price)} for the {label}. Does that work for you?"
+    return (
+        f"I hear you. It still {ballpark}; Ryan gives the exact number after a free walkthrough. "
+        "Want me to set that up?"
+    )
 
 
 def _floor_line(session: AICall, price: int) -> str:
     return (
-        f"Honestly, {money(price)} is the best Ryan can do for that scope. "
-        "If you'd like, he can come take a look and see if there's a way to trim the scope. Want me to set that up?"
+        "Ryan would rather come see it than lock in a number over the phone. "
+        "Want me to set up a free walkthrough?"
     )
 
 
@@ -554,18 +581,9 @@ def _slot_offer(session: AICall, now: datetime) -> str:
 
 def _close_line(session: AICall, price: int, now: datetime) -> str:
     rng = session.range() or {"label": session.job_type}
-    terms = pricing.deposit_sentence(session.book, price)
-    if terms:
-        dep = (
-            f" Once he confirms the scope, a {terms}. "
-            "I'll text you the details right after this call. "
-        )
-    else:
-        dep = " I'll text you the details right after this call. "
     return (
-        f"Perfect, so that's {money(price)} for the {rng['label']}, not counting {_excl(session)}. "
-        f"Ryan does a quick walkthrough before he starts to confirm everything."
-        + dep
+        f"Perfect. Ryan will confirm the exact number for the {rng['label']} at a free walkthrough. "
+        "I'll text you the details right after this call. "
         + _slot_offer(session, now)
     )
 
@@ -903,7 +921,8 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
             if not offered and not _PUSHBACK.search(last):
                 return _with_ai_admission(
                     session,
-                    f"That price is {money(session.last_offer)} for the {rng['label']}. How does that sound?",
+                    f"For the {rng['label']}, it's {ballpark_phrase(session.last_offer)}, labor and materials. "
+                    "Ryan gives the exact number after a free walkthrough. Want to set that up?",
                 ), "ask"
             if session.last_offer <= rng["floor"] or _LOWEST.search(last):
                 session.last_offer = rng["floor"]
@@ -924,8 +943,8 @@ def decide(session: AICall, decision: Optional[Dict[str, Any]], now: datetime) -
             times = " or ".join(session.offered_slots)
             if session.last_offer and session.range() and session.last_offer <= session.range()["floor"]:
                 line = (
-                    f"{money(session.range()['floor'])} is the best Ryan can do for that scope. "
-                    f"He'd need to see it in person to go any further. {times} still work if you want a walkthrough."
+                    "Ryan would rather see it in person than go any further over the phone. "
+                    f"{times} still work if you want a walkthrough."
                 )
             else:
                 line = f"Those same times still work: {times}. Which is better for you?"
@@ -1007,11 +1026,11 @@ def _response(inner: str) -> str:
     return '<?xml version="1.0" encoding="UTF-8"?><Response>' + inner + "</Response>"
 
 
-def _gather(text: str, session: AICall) -> str:
+def _gather(text: str, session: AICall, *, timeout: str = "5") -> str:
     return (
         f'<Gather input="speech" speechTimeout="{_attr(session.speech_wait)}" speechModel="phone_call" language="en-US" '
-        'bargeIn="true" actionOnEmptyResult="true" timeout="5" method="POST" '
-        f'action="{_attr(_url("turn", session))}" hints="{_attr(_HINTS)}">{_say(text)}</Gather>'
+        f'bargeIn="true" actionOnEmptyResult="true" timeout="{_attr(timeout)}" method="POST" '
+        f'action="{_attr(_url("turn", session))}" hints="{_attr(_HINTS)}">{_say(text) if text else ""}</Gather>'
     )
 
 
@@ -1022,9 +1041,8 @@ def answer_twiml(session: Optional[AICall]) -> str:
         from services import relay_call
 
         return relay_call.answer_twiml(session)
-    line = opening_line(session)
-    session.turns.append({"role": "assistant", "text": line})
-    return _response(_gather(line, session) + _say(_SILENT_LINE) + "<Hangup/>")
+    # Stay quiet and listen. The intro plays after they answer, or after ~7s of silence.
+    return _response(_gather("", session, timeout="7") + "<Hangup/>")
 
 
 def end_twiml(text: str) -> str:
@@ -1105,6 +1123,14 @@ async def handle_turn(
     if session is None:
         return _response("<Hangup/>")
     when = now or datetime.now(CHICAGO)
+    text = " ".join(str(speech or "").split())
+    if not session.greeted:
+        # Any first words mean they answered; only after that utterance ended do we intro.
+        # Empty (the 7s Gather timeout) gets a soft name-check at most.
+        if text:
+            _hear(session, text)
+        line = mark_greeted(session, soft=not bool(text))
+        return _response(_gather(line, session) + _say(_SILENT_LINE) + "<Hangup/>")
     if not _hear(session, speech):
         if session.outcome == "in progress":
             session.outcome = "no response"
@@ -1128,6 +1154,9 @@ async def start_turn(
     if session is None:
         return _response("<Hangup/>")
     text = " ".join(str(speech or "").split())
+    if not session.greeted:
+        # First utterance: play the short greeting (and maybe the answer) in handle_turn.
+        return await handle_turn(session, speech, ask=ask, now=now)
     filler = pick_filler(session, text) if text else ""
     if not filler:
         return await handle_turn(session, speech, ask=ask, now=now)
@@ -1227,9 +1256,9 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
     session.calendar_checked = busy is not None
     session.slots = candidate_slots(now or datetime.now(CHICAGO), busy)
     if session.engine != "relay":
-        # Classic path: render the opening before dialing so the first word plays on pickup.
-        # ConversationRelay speaks with Twilio's ElevenLabs voice instead.
-        await voice_audio.prerender([opening_line(session), *fixed_lines()])
+        # Classic path: prerender the intro and fixed lines. The intro itself waits until
+        # they answer (or ~7s). ConversationRelay uses Twilio's ElevenLabs voice instead.
+        await voice_audio.prerender([opening_line(session), opening_line(session, soft=True), *fixed_lines()])
     _keep(session)
     kwargs = {
         "to": to,
@@ -1264,7 +1293,7 @@ async def start_call(lead: Dict[str, Any], *, test: bool = False, now: Optional[
 
 
 def handle_amd(session: Optional[AICall], params: Dict[str, str]) -> None:
-    """A machine answered: leave a short voicemail instead of a conversation."""
+    """A machine or voicemail answered: hang up quietly. Do not leave a robotic message."""
     if session is None:
         return
     answered = str(params.get("AnsweredBy") or "").lower()
@@ -1278,9 +1307,10 @@ def handle_amd(session: Optional[AICall], params: Dict[str, str]) -> None:
     try:
         from services.outbound_contact import twilio_client
 
-        twilio_client().calls(sid).update(twiml=end_twiml(_VOICEMAIL_LINE))
+        twilio_client().calls(sid).update(twiml=_response("<Hangup/>"))
+        log.info("AI call hung up on machine sid=%s answered_by=%s (no voicemail left)", sid, answered)
     except Exception as exc:  # noqa: BLE001
-        log.warning("AI call voicemail update failed: %s", type(exc).__name__)
+        log.warning("AI call machine hangup failed: %s", type(exc).__name__)
 
 
 # ---------------------------------------------------------------- deposit link

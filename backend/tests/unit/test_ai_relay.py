@@ -46,9 +46,10 @@ class Wire:
         return "".join(m["token"] for m in self.texts())
 
 
-def convo_for(*replies, session=None):
+def convo_for(*replies, session=None, greeted=True):
     session = session or ai.AICall(INBOUND_LEAD, "+15045550142")
     session.engine = "relay"
+    session.greeted = greeted
     wire = Wire()
     convo = relay.RelayConversation(session, wire, deltas=deltas_for(*replies), now=lambda: NOW)
     return session, wire, convo
@@ -65,7 +66,7 @@ async def speak(convo, text):
     convo.agent_off.set()
 
 
-def test_relay_twiml_greets_on_pickup_with_elevenlabs(env):
+def test_relay_twiml_uses_jessica_and_does_not_greet_on_connect(env):
     session = ai.AICall(INBOUND_LEAD, "+15045550142")
     session.engine = "relay"
     xml = ai.answer_twiml(session)
@@ -74,11 +75,14 @@ def test_relay_twiml_greets_on_pickup_with_elevenlabs(env):
     cr = connect.find("ConversationRelay")
     assert connect.get("action").startswith(ORIGIN + "/api/twilio/voice/ai-call/relay-done?t=")
     assert cr.get("url") == "wss://geauxleads.onrender.com/api/twilio/voice/ai-call/relay?t=" + session.token
-    assert "Ryan's assistant" in cr.get("welcomeGreeting")
-    assert cr.get("ttsProvider") == "ElevenLabs" and cr.get("voice").endswith("-v4_turbo")
+    # No welcomeGreeting: stay quiet until they answer (or ~7s), then intro ourselves.
+    assert not (cr.get("welcomeGreeting") or "").strip()
+    assert cr.get("ttsProvider") == "ElevenLabs"
+    # Jessica conversational, v4 Turbo, casual stability/similarity.
+    assert cr.get("voice").startswith("cgSgspJ2msm6clMCkdW9-v4_turbo-")
     assert cr.get("transcriptionProvider") == "Deepgram"
     assert cr.get("interruptible") == "any" and "speaker-events" in cr.get("events")
-    assert session.turns[0]["role"] == "assistant"
+    assert session.turns == [] and session.greeted is False
 
 
 def test_voice_override_and_classic_default(env, monkeypatch):
@@ -87,7 +91,9 @@ def test_voice_override_and_classic_default(env, monkeypatch):
     session.engine = "relay"
     assert 'voice="abc-flash_v2_5"' in ai.answer_twiml(session)
     classic = ai.AICall(INBOUND_LEAD, "+15045550142")
-    assert "<Gather" in ai.answer_twiml(classic)
+    xml = ai.answer_twiml(classic)
+    assert "<Gather" in xml and "<Say" not in xml.split("<Gather")[0]
+    assert classic.greeted is False and classic.turns == []
 
 
 def test_engine_setting_and_kill_switch(env, monkeypatch):
@@ -145,8 +151,9 @@ def test_quote_is_a_code_line(env):
     session, wire, convo = convo_for({"action": "quote", "job_type": "tub_to_shower", "say": "$1 only!"})
     run(speak(convo, "what would a tub to shower cost"))
     said = wire.spoken()
-    assert "$1 only" not in said and "$3,000" in said
-    assert wire.texts()[-1]["last"] is True and len(wire.texts()) == 1
+    assert "$1 only" not in said and "$" not in said and "3,000" not in said
+    assert "few-thousand range" in said and "walkthrough" in said.lower()
+    assert wire.texts()[-1]["last"] is True
 
 
 def test_license_slip_replaced_by_truth_line(env):
@@ -203,17 +210,95 @@ def test_interrupt_cancels_and_records_what_was_heard(env):
     assert session.turns[-1]["text"] == "Okay. Tell me [interrupted]"
 
 
-def test_silence_ends_politely(env, monkeypatch):
-    monkeypatch.setattr(relay, "SILENCE_SECONDS", 0.01)
-    session, wire, convo = convo_for()
+
+def test_opening_line_is_short_name_check(env):
+    session = ai.AICall(INBOUND_LEAD, "+15045550142")
+    line = ai.opening_line(session)
+    assert line == "Hi, is this Jane? This is Ryan's assistant with The Shirtless Handyman."
+    assert "reached out" not in line and "quick minute" not in line
+    assert ai.opening_line(session, soft=True) == "Hi, is this Jane?"
+
+
+def test_does_not_greet_on_short_silence(env):
+    session, wire, convo = convo_for(greeted=False)
 
     async def go():
         await convo.handle({"type": "setup", "callSid": "CA1"})
-        await convo.handle({"type": "info", "name": "agentSpeaking", "value": "off"})
-        await asyncio.sleep(0.05)
-        convo.agent_off.set()
         await asyncio.sleep(0.05)
     run(go())
+    assert session.greeted is False and wire.texts() == []
+
+
+def test_soft_name_check_only_after_long_silence(env, monkeypatch):
+    monkeypatch.setattr(relay, "GREET_WAIT", 0.02)
+    session, wire, convo = convo_for(greeted=False)
+
+    async def go():
+        await convo.handle({"type": "setup", "callSid": "CA1"})
+        assert wire.texts() == [] and session.greeted is False
+        await asyncio.sleep(0.08)
+        convo.agent_off.set()
+    run(go())
+    assert session.greeted is True
+    assert wire.spoken() == "Hi, is this Jane?"
+    assert "Shirtless Handyman" not in wire.spoken()
+    assert all(m["type"] != "end" for m in wire.sent)
+
+
+def test_any_first_words_get_the_intro_after_the_utterance_ends(env, monkeypatch):
+    monkeypatch.setattr(relay, "GREET_WAIT", 5)
+    for first in ("Yeah?", "This is Mike", "Hello"):
+        session, wire, convo = convo_for({"action": "ask", "say": "Should not be said yet."}, greeted=False)
+
+        async def go(text=first):
+            await convo.handle({"type": "setup", "callSid": "CA1"})
+            await convo.handle({"type": "prompt", "voicePrompt": text, "last": False})
+            assert wire.texts() == [] and session.greeted is False  # still talking; don't speak over them
+            await convo.handle({"type": "prompt", "voicePrompt": text, "last": True})
+            if convo.turn_task is not None:
+                await convo.turn_task
+            convo.agent_off.set()
+        run(go())
+        assert "Should not be said" not in wire.spoken()
+        assert wire.spoken() == "Hi, is this Jane? This is Ryan's assistant with The Shirtless Handyman."
+        assert session.user_turns == 1
+        assert session.turns[0]["text"] == first
+        assert session.greeted is True
+
+
+def test_talking_cancels_the_silence_fallback(env, monkeypatch):
+    monkeypatch.setattr(relay, "GREET_WAIT", 0.02)
+    session, wire, convo = convo_for(greeted=False)
+
+    async def go():
+        await convo.handle({"type": "setup", "callSid": "CA1"})
+        await convo.handle({"type": "info", "name": "clientSpeaking", "value": "on"})
+        await asyncio.sleep(0.08)  # would have soft-greeted if we had not cancelled
+        assert session.greeted is False and wire.texts() == []
+    run(go())
+
+
+def test_silence_ends_politely(env, monkeypatch):
+    monkeypatch.setattr(relay, "GREET_WAIT", 0.01)
+    monkeypatch.setattr(relay, "SILENCE_SECONDS", 0.01)
+    session, wire, convo = convo_for(greeted=False)
+
+    async def go():
+        await convo.handle({"type": "setup", "callSid": "CA1"})
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if session.greeted:
+                break
+        convo.agent_off.set()
+        await convo.handle({"type": "info", "name": "agentSpeaking", "value": "on"})
+        await convo.handle({"type": "info", "name": "agentSpeaking", "value": "off"})
+        for _ in range(40):
+            await asyncio.sleep(0.01)
+            convo.agent_off.set()
+            if any(m.get("type") == "end" for m in wire.sent):
+                break
+    run(go())
+    assert wire.spoken().startswith("Hi, is this Jane?")
     assert ai._SILENT_LINE in wire.spoken() and wire.sent[-1]["type"] == "end"
     assert session.outcome == "no response"
 
@@ -248,7 +333,8 @@ def test_done_falls_back_to_classic_when_relay_never_started(env):
     ai.answer_twiml(session)
     xml = relay.done_twiml(session, {"SessionStatus": "failed", "ErrorCode": "64101"})
     assert "<Gather" in xml and session.engine == "classic"
-    assert sum(1 for t in session.turns if t["role"] == "assistant") == 1
+    # Classic fallback also waits to greet; nothing has been spoken yet.
+    assert sum(1 for t in session.turns if t["role"] == "assistant") == 0
     session2 = ai.AICall(INBOUND_LEAD, "+15045550142")
     session2.relay_connected = True
     assert "<Hangup/>" in relay.done_twiml(session2, {"SessionStatus": "ended"})

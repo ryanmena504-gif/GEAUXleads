@@ -45,8 +45,8 @@ with the payment. Placeholder payment links are never sent.
 
 Settings > AI call voice & pause > Voice engine (`ai_call_voice_engine`: `relay` or `classic`, default `relay`). Read when a call is placed, so a change applies to the next call.
 
-- **ConversationRelay** (`relay`): the answer TwiML is `<Connect><ConversationRelay>`. Twilio does speech-to-text (Deepgram Flux), end-of-turn detection, interruptions and the voice (ElevenLabs `21m00Tcm4TlvDq8ikWAM-v4_turbo`, "Rachel"). The greeting is `welcomeGreeting`, so it plays as soon as the call connects. The app gets the caller's words over the websocket `/api/twilio/voice/ai-call/relay` and streams the reply back as text, sentence by sentence.
-  - Same brain and guardrails as classic (`services/relay_call.py` calls `decide()`): prices, deposits, the licensing line and the AI line come from code. The model's own sentences are streamed only on plain "ask" turns, and any sentence with a dollar figure, a licensing slip or an identity slip is never sent.
+- **ConversationRelay** (`relay`): the answer TwiML is `<Connect><ConversationRelay>`. Twilio does speech-to-text (Deepgram Flux), end-of-turn detection, interruptions and the voice (ElevenLabs Jessica `cgSgspJ2msm6clMCkdW9-v4_turbo-0.35_0.75`, conversational, casual settings). There is no `welcomeGreeting`: on outbound calls the assistant stays quiet until the callee answers (any first words). After that utterance ends it says a short "Hi, is this {name}? This is Ryan's assistant with The Shirtless Handyman." If nobody speaks for about 7 seconds it offers a soft "Hi, is this {name}?" at most. A machine or voicemail is hung up on; no message is left. The app gets the caller's words over the websocket `/api/twilio/voice/ai-call/relay` and streams the reply back as text, sentence by sentence.
+  - Same brain and guardrails as classic (`services/relay_call.py` calls `decide()`): ballpark + walkthrough lines, the licensing line and the AI line come from code. The model's own sentences are streamed only on plain "ask" turns, and any sentence with a dollar figure, a licensing slip or an identity slip is never sent.
   - Silence for 8 s after the assistant finishes: the "not a good time" line, then the call ends.
   - If ConversationRelay fails to start (for example the AI/ML addendum is not accepted, or a voice is rejected), the `<Connect action>` callback `/api/twilio/voice/ai-call/relay-done` puts the same call on the classic path.
   - Each turn logs `AI relay turn timing: turn= stt_final_ms= first_token_ms= first_text_ms= first_audio_ms= speech_end_to_audio_ms=`, measured from Twilio's `clientSpeaking off` / prompt / `agentSpeaking on` events.
@@ -61,13 +61,19 @@ Settings > AI call voice & pause > Voice engine (`ai_call_voice_engine`: `relay`
   cold public-record lead. Opt-outs and Do Not Contact block. 9am-6pm in the
   lead's time zone. One AI call per lead per 24 h, two total.
 - The model never sees or says a number. It asks to quote/counter/accept and
-  the code sets the price: open, then equal steps down to the floor, never
-  below. A customer's own number is accepted only inside the range. Any
+  the code tracks the price internally (open, then equal steps down to the
+  floor, never below). Spoken lines never include an exact dollar amount or a
+  per-square-foot rate: only a vague ballpark (for example "usually in the
+  few-thousand range"), then a free walkthrough where Ryan gives the exact
+  number. A customer's own number is accepted only inside the range. Any
   dollar figure the model writes itself is dropped.
 - Says it is Ryan's assistant; admits being an AI assistant when asked; never
   claims to be Ryan; license answer is the honest line only.
-- Opening line is rendered before dialing; machine detection is async, so the
-  person hears it on pickup. A machine gets a short voicemail.
+- On outbound calls the assistant stays quiet until the callee answers (any
+  first words). After that utterance ends: "Hi, is this {name}? This is Ryan's
+  assistant with The Shirtless Handyman." If nobody speaks for about 7 seconds,
+  a soft "Hi, is this {name}?" at most. A machine or voicemail is hung up on;
+  we do not leave a message.
 - One try for every paid call (Twilio, OpenAI, Square, Airtable). No retries.
 
 ## After the call
