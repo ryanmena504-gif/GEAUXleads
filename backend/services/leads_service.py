@@ -71,6 +71,11 @@ LEADS_FIELD_MAP: Dict[str, str] = {
     "Enrichment status": "enrichment_status",
     "Hunt status": "hunt_status",
     "Estimated job value": "estimated_job_value",
+    # Warm follow-up clock. Not the cold sequence's Next followup / Outreach attempt.
+    "Next Touch": "next_touch",
+    "Touch Count": "touch_count",
+    "High Value": "high_value",
+    "Clock Stage": "clock_stage",
     "contact confidence": "contact_confidence",
     "Contact name": "contact_name",
     "Public Contact Evidence": "public_contact_evidence",
@@ -114,6 +119,11 @@ EDITABLE_FIELDS = {
     "Status",
     "First message",
     "Hunt status",
+    "Next Touch",
+    "Touch Count",
+    "High Value",
+    "Clock Stage",
+    "Priority",
 }
 
 # Hunt statuses that mean "leave this lead alone" for the NBA queue.
