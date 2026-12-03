@@ -331,3 +331,27 @@ def test_send_falls_back_to_the_old_email_column_when_contact_email_is_blank(cli
     )
     assert response.status_code == 200
     assert sent["to"] == "old@legacy.test"
+
+
+
+def test_lockin_booked_accepts_the_shared_secret_without_the_app_password(client, monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "app-pass")
+    monkeypatch.setenv("LOCKIN_WEBHOOK_SECRET", "lockin-pass")
+    # Wrong or missing secret still needs the app password.
+    denied = client.post("/api/lockin/booked", json={"slot_iso": "2026-12-08T10:00:00-06:00", "phone": "5045550123", "dry_run": True})
+    assert denied.status_code == 401
+    wrong = client.post("/api/lockin/booked", headers={"x-lockin-secret": "nope"},
+                        json={"slot_iso": "2026-12-08T10:00:00-06:00", "phone": "5045550123", "dry_run": True})
+    assert wrong.status_code == 401
+    # The shared secret opens only this route.
+    locked = client.get("/api/config", headers={"x-lockin-secret": "lockin-pass"})
+    assert locked.status_code == 401
+    ok = client.post("/api/lockin/booked", headers={"x-lockin-secret": "lockin-pass"},
+                     json={"slot_iso": "2026-12-08T10:00:00-06:00", "phone": "5045550123", "name": "Test", "dry_run": True})
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["dry_run"] is True and "nothing sent" in body["status"]
+    # App password still works.
+    also = client.post("/api/lockin/booked", headers={"x-app-password": "app-pass"},
+                       json={"slot_iso": "2026-12-08T10:00:00-06:00", "phone": "5045550123", "dry_run": True})
+    assert also.status_code == 200

@@ -3762,13 +3762,19 @@ async def require_app_password(request: Request, call_next):
     path = request.url.path
     if not path.startswith("/api/") or path.rstrip("/") in ("/api/health", "/api/health/deep"):
         return await call_next(request)
-    from services.access_control import is_twilio_signed_path, password_failure, presented_app_password
+    from services.access_control import (
+        is_lockin_booked_path, is_twilio_signed_path, lockin_webhook_ok,
+        password_failure, presented_app_password,
+    )
     if request.method in ("GET", "HEAD") and path.startswith("/api/twilio/voice/audio/"):
         # Twilio <Play> fetches cached secretary audio without a password.
         # Only salted, unguessable keys are served (see voice_audio.py).
         return await call_next(request)
     if request.method == "POST" and is_twilio_signed_path(path):
         # The route itself rejects a missing or wrong X-Twilio-Signature.
+        return await call_next(request)
+    if request.method == "POST" and is_lockin_booked_path(path) and lockin_webhook_ok(request.headers):
+        # The website books a visit with LOCKIN_WEBHOOK_SECRET. App password still works too.
         return await call_next(request)
     supplied = presented_app_password(request.headers, request.query_params, path)
     failure = password_failure(supplied)

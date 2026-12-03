@@ -173,3 +173,19 @@ def test_ai_call_walkthrough_registers_the_booking(monkeypatch):
                                   create_job=lambda s, w: "recJ"))
     assert lock.K_BOOKED in {k for _s, k, _n in lock._lines(lead)}
     assert out["outcome"] == "walkthrough booked"
+
+
+def test_job_fields_include_visit_date_and_keep_the_name():
+    lead = make_lead()
+    fields = lock.job_fields(lead, SLOT, "book")
+    from services import ai_call_service as ai
+    assert fields[ai.F_JOB_VISIT_DATE] == "2026-12-08"
+    assert fields[ai.F_JOB_STATUS] == "scheduled"
+    assert "Tue Dec 8 10:00 AM CT" in fields[ai.F_JOB_NAME]
+    assert fields[ai.F_JOB_LEAD] == ["recL1"]
+
+
+def test_deposit_text_mentions_name_and_address_once(monkeypatch):
+    monkeypatch.setenv("CASHAPP_HANDLE", "shirtlesshandyman")
+    text = lock.deposit_request_template(make_lead(), SLOT)
+    assert text.lower().count("name and address") == 1
