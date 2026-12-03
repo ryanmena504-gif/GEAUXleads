@@ -65,6 +65,19 @@ def send_text(lead: Dict[str, Any], body: str) -> Dict[str, str]:
     return {"sid": sid, "status": status, "body": text}
 
 
+def _stop_followup_clock(matches: List[Dict[str, Any]], svc: Any) -> None:
+    """A reply, including STOP, takes a warm lead off the follow-up clock."""
+    if not matches:
+        return
+    try:
+        from services import followup_clock_service as clock
+
+        for lead in matches:
+            clock.handle_reply(lead, svc=svc)
+    except Exception as exc:  # noqa: BLE001 - the inbound text is already saved
+        log.warning("Follow-up clock reply handling failed: %s", type(exc).__name__)
+
+
 def handle_inbound(
     params: Dict[str, str],
     leads: List[Dict[str, Any]],
@@ -108,6 +121,7 @@ def handle_inbound(
         elif action == "start":
             contact.mark_sms_opt_in(svc, lead_id, sid)
     if action:
+        _stop_followup_clock(matches, svc)
         log.info("Inbound SMS action=%s matches=%s", action, len(matches))
         return {"action": action, "matched": len(matches)}
 
@@ -134,6 +148,7 @@ def handle_inbound(
         lockin_service.handle_inbound_text(matches[0] if matches else None, body, svc=svc, send=reply)
     except Exception as exc:  # noqa: BLE001 - the text is already saved and forwarded
         log.warning("Lock-in YES handling failed: %s", type(exc).__name__)
+    _stop_followup_clock(matches, svc)
     notify = alert or send_sms
     try:
         sent = notify(inbound_alert(digits, body, media, matches[0] if matches else None))

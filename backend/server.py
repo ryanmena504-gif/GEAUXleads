@@ -61,6 +61,32 @@ async def _lockin_loop(every: int = 300):
         await asyncio.sleep(every)
 
 
+async def _followup_clock_loop():
+    """Weekdays at 10 AM CT. Clock Stage decides the step; flags go out on this pass."""
+    log = logging.getLogger("bloodhound.followup_clock")
+    await asyncio.sleep(90)
+    ran_on = None
+    while True:
+        delay = 300
+        try:
+            from datetime import datetime
+            from services import followup_clock_service as clock
+            now = datetime.now(clock.CHICAGO)
+            if clock.should_run_scheduled(now, already_ran=ran_on == now.date()):
+                svc = get_opportunity_service()
+                leads = await _bg(svc.all) if hasattr(svc, "all") else []
+                actions = await _bg(lambda: clock.tick(leads, svc=svc, now=now))
+                ran_on = now.date()
+                if actions:
+                    log.info("Follow-up clock: %s", [(a.get("kind"), a.get("status")) for a in actions])
+            delay = clock.seconds_until_next_window(
+                datetime.now(clock.CHICAGO), already_ran=ran_on == datetime.now(clock.CHICAGO).date()
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Follow-up clock tick failed: %s", type(exc).__name__)
+        await asyncio.sleep(delay)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Worker pool for _bg(): the default is min(32, cpu+4), which on a small
@@ -91,6 +117,12 @@ async def lifespan(_app: FastAPI):
     # the leads, so a restart loses nothing. LOCKIN_TICKS=off turns the loop off.
     if (os.environ.get("LOCKIN_TICKS") or "on").strip().lower() != "off":
         _app.state.lockin_task = asyncio.create_task(_lockin_loop())
+    # Follow-up clock: weekday 10 AM CT. Missed call, yes-before-quote, and
+    # quote-sent each have their own steps. FOLLOWUP_CLOCK_TICKS=off leaves the
+    # loop unstarted. Live sends also wait for FOLLOWUP_CLOCK_START_DATE
+    # (default 2026-12-04).
+    if (os.environ.get("FOLLOWUP_CLOCK_TICKS") or "on").strip().lower() != "off":
+        _app.state.followup_clock_task = asyncio.create_task(_followup_clock_loop())
     # Research does not start from this process. A restart used to arm a
     # 24-hour timer and could spend the day's cap ten minutes after every
     # deploy. The morning cron calls POST /api/enrichment/run instead.
@@ -3547,6 +3579,25 @@ async def lockin_tick(dry_run: bool = False):
     svc = get_opportunity_service()
     leads = await _bg(svc.all) if hasattr(svc, "all") else []
     return {"actions": await _bg(lambda: lock.tick(leads, svc=svc, dry_run=dry_run)), "dry_run": dry_run}
+
+
+@api_router.post("/followup-clock/tick")
+async def followup_clock_tick(dry_run: bool = False):
+    """Run the warm-lead follow-up pass now. The app also runs it weekdays at 10 AM CT.
+
+    dry_run=true writes nothing and contacts nobody. Live sends stay off until
+    FOLLOWUP_CLOCK_START_DATE (default 2026-12-04) and when FOLLOWUP_CLOCK_TICKS=off.
+    """
+    from services import followup_clock_service as clock
+    svc = get_opportunity_service()
+    leads = await _bg(svc.all) if hasattr(svc, "all") else []
+    actions = await _bg(lambda: clock.tick(leads, svc=svc, dry_run=dry_run))
+    return {
+        "actions": actions,
+        "dry_run": dry_run,
+        "enabled": clock.ticks_enabled(),
+        "start_date": clock.start_date().isoformat(),
+    }
 
 
 @api_router.post("/lockin/deposit-text/{opp_id}")
