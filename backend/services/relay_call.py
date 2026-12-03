@@ -7,9 +7,11 @@ recognition before it even called us, which no server change could touch.
 
 Same brain, same guardrails as ai_call_service.py (it owns the price book, the
 decisions, the wrap-up texts and the Airtable logging):
-  * Only code-written lines state prices or deposits. The model's own words are
-    streamed only on plain "ask" turns, one sentence at a time, and any sentence
-    with a dollar figure, a licensing slip or an identity slip is never sent.
+  * Only code-written lines talk about price, and even those are a vague ballpark
+    (never an exact figure or a per-square-foot rate) that steers to a walkthrough.
+    The model's own words are streamed only on plain "ask" turns, one sentence at a
+    time, and any sentence with a dollar figure, a licensing slip or an identity
+    slip is never sent.
   * Asked if it's a robot: the code's AI line goes out first.
   * Opt-out, walkthrough, close, deposit texts: unchanged (decide() and finalize()).
 
@@ -38,11 +40,14 @@ log = logging.getLogger("bloodhound.ai_relay")
 
 ENGINE_RELAY = "relay"
 ENGINE_CLASSIC = "classic"
-# ElevenLabs "Rachel" (warm, natural American female) on the v4 Turbo model: about
-# 100 ms to first audio per Twilio. Override with AI_CALL_RELAY_VOICE.
-DEFAULT_VOICE = "21m00Tcm4TlvDq8ikWAM-v4_turbo"
+# ElevenLabs "Jessica" (conversational American female) on v4 Turbo, with a slightly
+# lower stability so the delivery stays casual, not read-aloud. Rachel (narration)
+# sounded computer-generated on the first live call. Override with AI_CALL_RELAY_VOICE.
+# Format: VOICE_ID-v4_turbo-stability_similarity  (Twilio ConversationRelay).
+DEFAULT_VOICE = "cgSgspJ2msm6clMCkdW9-v4_turbo-0.35_0.75"
 DEFAULT_STT_MODEL = "flux"  # Deepgram Flux: its own fast end-of-turn detection
 SILENCE_SECONDS = 8.0
+GREET_WAIT = 7.0  # seconds of silence after pickup before a soft name-check, if they never speak
 _SENTINEL = "\u2063SAY\u2063"
 # Actions whose spoken line depends on the model's full sentence: wait for it.
 _WAIT_FOR_SAY = frozenset({"visit", "human", "decline", "callback", "goodbye"})
@@ -83,17 +88,14 @@ def ws_url(session: "ai.AICall") -> str:
 
 
 def answer_twiml(session: "ai.AICall") -> str:
-    """Greeting plays the instant the socket is up, in the same voice as every reply."""
+    """Connect the socket only. The greeting waits for a hello or a short silence."""
     socket = ws_url(session)
     if not socket:
         session.engine = ENGINE_CLASSIC
         return ai.answer_twiml(session)
-    line = ai.opening_line(session)
-    session.turns.append({"role": "assistant", "text": line})
     action = ai._url("relay-done", session)
     relay = (
-        f'<ConversationRelay url="{_attr(socket)}" welcomeGreeting="{_attr(line)}" '
-        'welcomeGreetingInterruptible="any" language="en-US" '
+        f'<ConversationRelay url="{_attr(socket)}" language="en-US" '
         f'ttsProvider="ElevenLabs" voice="{_attr(voice())}" elevenlabsTextNormalization="on" '
         f'transcriptionProvider="Deepgram" speechModel="{_attr(stt_model())}" '
         'interruptible="any" ignoreBackchannel="true" events="speaker-events" '
@@ -207,6 +209,7 @@ class RelayConversation:
         self.now = now or (lambda: datetime.now(ai.CHICAGO))
         self.turn_task: Optional[asyncio.Task] = None
         self.silence_task: Optional[asyncio.Task] = None
+        self.greet_task: Optional[asyncio.Task] = None
         self.agent_off = asyncio.Event()
         self.agent_off.set()
         self.ending = False
@@ -219,19 +222,25 @@ class RelayConversation:
         if kind == "setup":
             self.session.relay_connected = True
             self.session.sid = self.session.sid or str(message.get("callSid") or "")
-            self.agent_off.clear()  # the greeting is playing
-            self._arm_silence()
+            if not self.session.greeted and self.session.outcome != "voicemail":
+                self._arm_greet()
+            else:
+                self._arm_silence()
         elif kind == "info":
             self._on_info(str(message.get("name") or ""), str(message.get("value") or ""))
         elif kind == "prompt":
             if message.get("last") is False:
                 return
             self._cancel_silence()
+            self._cancel_greet()
             text = " ".join(str(message.get("voicePrompt") or "").split())
             if not text or self.ending:
                 return
             await self._cancel_turn()
-            self.turn_task = asyncio.ensure_future(self.turn(text))
+            if not self.session.greeted:
+                self.turn_task = asyncio.ensure_future(self._first_utterance(text))
+            else:
+                self.turn_task = asyncio.ensure_future(self.turn(text))
         elif kind == "interrupt":
             self._cancel_silence()
             await self._cancel_turn()
@@ -247,8 +256,11 @@ class RelayConversation:
         if name == "clientSpeaking":
             if value == "on":
                 self._cancel_silence()
+                self._cancel_greet()  # never talk over them; wait until their utterance ends
             else:
                 self.client_off_at = now
+                if not self.session.greeted and not self.ending:
+                    self._arm_greet()  # restart the 7s fallback only if a prompt never arrives
         elif name == "agentSpeaking":
             if value == "on":
                 self.agent_off.clear()
@@ -404,6 +416,41 @@ class RelayConversation:
             pass
         await self.send_json({"type": "end", "handoffData": json.dumps({"outcome": self.session.outcome})})
 
+    async def _first_utterance(self, text: str) -> None:
+        """They answered with any first words. After that utterance ended, give the short intro only."""
+        if self.session.outcome == "voicemail":
+            return
+        ai._hear(self.session, text)
+        await self._deliver_greeting(soft=False)
+
+    async def _deliver_greeting(self, *, soft: bool = False) -> None:
+        if self.session.outcome == "voicemail":
+            return
+        line = ai.mark_greeted(self.session, soft=soft)
+        if not line:
+            return
+        await self._say(line, last=True)
+
+    def _arm_greet(self) -> None:
+        self._cancel_greet()
+        self.greet_task = asyncio.ensure_future(self._greet_watch())
+
+    def _cancel_greet(self) -> None:
+        if self.greet_task is not None and not self.greet_task.done():
+            self.greet_task.cancel()
+        self.greet_task = None
+
+    async def _greet_watch(self) -> None:
+        try:
+            await asyncio.sleep(GREET_WAIT)
+        except asyncio.CancelledError:
+            return
+        if self.ending or self.session.greeted or self.session.outcome == "voicemail":
+            return
+        if self.turn_task is not None and not self.turn_task.done():
+            return
+        await self._deliver_greeting(soft=True)
+
     # -- silence ---------------------------------------------------------
     def _arm_silence(self, after_speech: str = "") -> None:
         self._cancel_silence()
@@ -438,6 +485,7 @@ class RelayConversation:
                 pass
 
     async def close(self) -> None:
+        self._cancel_greet()
         self._cancel_silence()
         await self._cancel_turn()
 
