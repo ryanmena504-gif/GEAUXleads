@@ -1690,8 +1690,26 @@ async def finalize(
 
     from services.outbound_contact import opt_out_message
 
+    lockin = None
+    if session.outcome in {"closed", "walkthrough booked"} and session.visit_at and not session.test and session.lead_id:
+        # Same-day lock-in: confirmation (address + photos), day-before YES, 2-hour reminder.
+        from services import lockin_service
+
+        try:
+            lockin = lockin_service.register_booking(
+                dict(session.lead, id=session.lead_id), session.visit_at, source="ai call", svc=svc, now=when,
+                create_job=lambda *_a: None,  # the Jobs row for this call is written above
+                confirm=session.outcome == "walkthrough booked",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Lock-in registration failed: %s", type(exc).__name__)
+        if lockin and lockin.get("sms"):
+            wrote.append("lock-in confirmation texted")
+
     texted = None
     body = customer_text(session, link, deposit)
+    if lockin and lockin.get("sms"):
+        body = None  # the lock-in confirmation already carries the time
     if body and session.outcome != "opted out" and not opt_out_message(session.lead) and session.to:
         from services.phone_secretary_service import send_caller_sms
 

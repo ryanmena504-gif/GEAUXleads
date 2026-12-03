@@ -45,6 +45,22 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 
+async def _lockin_loop(every: int = 300):
+    log = logging.getLogger("bloodhound.lockin")
+    await asyncio.sleep(60)
+    while True:
+        try:
+            from services import lockin_service as lock
+            svc = get_opportunity_service()
+            leads = await _bg(svc.all) if hasattr(svc, "all") else []
+            actions = await _bg(lambda: lock.tick(leads, svc=svc))
+            if actions:
+                log.info("Lock-in tick: %s", [(a["kind"], a.get("sms") or a.get("alerted")) for a in actions])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Lock-in tick failed: %s", type(exc).__name__)
+        await asyncio.sleep(every)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Worker pool for _bg(): the default is min(32, cpu+4), which on a small
@@ -71,6 +87,10 @@ async def lifespan(_app: FastAPI):
         _app.state.phone_audio_task = asyncio.create_task(_secretary.warm_audio())
     except Exception:
         logging.getLogger("bloodhound").exception("Phone audio warmup did not start")
+    # Same-day lock-in: day-before YES text, 2-hour reminder, no-YES flag. Markers live on
+    # the leads, so a restart loses nothing. LOCKIN_TICKS=off turns the loop off.
+    if (os.environ.get("LOCKIN_TICKS") or "on").strip().lower() != "off":
+        _app.state.lockin_task = asyncio.create_task(_lockin_loop())
     # Research does not start from this process. A restart used to arm a
     # 24-hour timer and could spend the day's cap ten minutes after every
     # deploy. The morning cron calls POST /api/enrichment/run instead.
@@ -3453,6 +3473,103 @@ async def twilio_sms_inbound(request: Request):
     leads = await _bg(svc.all) if hasattr(svc, "all") else []
     await _bg(texts.handle_inbound, params, leads, svc)
     return _xml(texts.EMPTY_TWIML)
+
+
+# ============================================================================
+# Same-day lock-in (services/lockin_service.py). Behind the app password.
+# ============================================================================
+class LockinBookedBody(BaseModel):
+    lead_id: Optional[str] = None
+    phone: Optional[str] = None
+    name: Optional[str] = None
+    slot_iso: str
+    source: str = "sms"          # book | sms | ai call
+    dry_run: bool = False
+
+
+class LockinDepositBody(BaseModel):
+    start_iso: Optional[str] = None
+    amount_text: Optional[str] = None   # Money Man supplies this; never baked in
+    send: bool = False
+
+
+def _parse_slot(value: str):
+    from datetime import datetime
+    from services.lockin_service import CHICAGO
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="slot_iso must be an ISO time like 2026-12-08T10:00:00-06:00")
+    return when if when.tzinfo else when.replace(tzinfo=CHICAGO)
+
+
+@api_router.post("/lockin/booked")
+async def lockin_booked(body: LockinBookedBody):
+    """A lead just booked (the /book page, a text, or a call). Texts the confirmation
+    (address + 2-3 photos), logs the visit, and schedules the day-before and 2-hour texts."""
+    from services import lockin_service as lock
+    from services.field_norm import phone_digits
+    from services.missed_call_service import match_leads
+
+    slot = _parse_slot(body.slot_iso)
+    svc = get_opportunity_service()
+    lead = None
+    if body.lead_id:
+        _svc, lead = await _load_lead(body.lead_id)
+    if not lead and body.phone:
+        digits = (phone_digits(body.phone) or "")[-10:]
+        leads = await _bg(svc.all) if hasattr(svc, "all") else []
+        found = match_leads(digits, leads)
+        lead = found[0] if found else None
+        if not lead and digits and not body.dry_run:
+            from services import phone_secretary_service as sec
+            from datetime import datetime
+            session = sec.CallSession("", "+1" + digits, digits)
+            session.name = (body.name or "")[:80]
+            session.project = "walkthrough booking"
+            session.spoke = True
+            fields = sec.lead_fields(session, datetime.now(sec.NEW_ORLEANS))
+            fields["Notes"] = f"Booked a walkthrough ({body.source})."
+            new_id = await _bg(sec.create_inbound_lead, fields)
+            lead = {"id": new_id or "", "contact_phone": "+1" + digits, "contact_name": body.name or "",
+                    "activity_log_raw": ""}
+        elif not lead:
+            lead = {"id": "", "contact_phone": "+1" + digits, "contact_name": body.name or "", "activity_log_raw": ""}
+    if not lead:
+        raise HTTPException(status_code=404, detail="Give lead_id or phone")
+    return await _bg(lambda: lock.register_booking(lead, slot, source=body.source, svc=svc, dry_run=body.dry_run))
+
+
+@api_router.post("/lockin/tick")
+async def lockin_tick(dry_run: bool = False):
+    """Run the day-before / 2-hour / no-YES pass now. The app also runs it every 5 minutes."""
+    from services import lockin_service as lock
+    svc = get_opportunity_service()
+    leads = await _bg(svc.all) if hasattr(svc, "all") else []
+    return {"actions": await _bg(lambda: lock.tick(leads, svc=svc, dry_run=dry_run)), "dry_run": dry_run}
+
+
+@api_router.post("/lockin/deposit-text/{opp_id}")
+async def lockin_deposit_text(opp_id: str, body: LockinDepositBody):
+    """After a quote: the 50% Venmo / Cash App deposit text. No dollar amount is built in.
+    Without amount_text it only previews the placeholder text; it will not send."""
+    from services import lockin_service as lock
+    svc, lead = await _load_lead(opp_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    start = _parse_slot(body.start_iso) if body.start_iso else None
+    text = lock.deposit_request_template(lead, start, body.amount_text)
+    out = {"text": text, "sent": False, "blocked": lock.deposit_text_ready(text)}
+    if body.send and not out["blocked"]:
+        block = lock.text_block_reason(lead, lock._digits(lead))
+        if block:
+            out["blocked"] = block
+        else:
+            sid = await _bg(lambda: lock._send(lead, text, "Deposit request (50% Venmo/Cash App)", None))
+            out["sent"] = bool(sid)
+            if sid and start:
+                await _bg(lambda: lock._mark(svc, opp_id, lock.K_DEPOSIT, start))
+    return out
 
 
 # ============================================================================

@@ -128,6 +128,12 @@ def handle_inbound(
         return {"action": "ignored", "matched": 0}
     lead_id = persist_text(digits=digits, body=body, media=media, leads=leads, svc=svc)
     matches = match_leads(digits, leads) if digits else []
+    try:
+        from services import lockin_service
+
+        lockin_service.handle_inbound_text(matches[0] if matches else None, body, svc=svc, send=reply)
+    except Exception as exc:  # noqa: BLE001 - the text is already saved and forwarded
+        log.warning("Lock-in YES handling failed: %s", type(exc).__name__)
     notify = alert or send_sms
     try:
         sent = notify(inbound_alert(digits, body, media, matches[0] if matches else None))
