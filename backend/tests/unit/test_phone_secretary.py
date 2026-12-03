@@ -414,6 +414,36 @@ def test_create_does_not_add_select_options(env, monkeypatch):
     assert seen["typecast"] is False
 
 
+def _capture_sms(monkeypatch):
+    sent = []
+
+    class _Msgs:
+        def create(self, **kwargs):
+            sent.append(kwargs)
+
+            class _Msg:
+                sid = "SMmsg"
+            return _Msg()
+
+    class _Client:
+        messages = _Msgs()
+
+    monkeypatch.setattr("services.outbound_contact.twilio_client", lambda: _Client())
+    return sent
+
+
+def test_caller_text_goes_straight_from_the_shop_number_not_the_messaging_service(env, monkeypatch):
+    """A Messaging Service quiet-hours hold delayed a batch 10.8 hours. Never use it by default."""
+    sent = _capture_sms(monkeypatch)
+    monkeypatch.setenv("TWILIO_MESSAGING_SERVICE_SID", "MG123")
+    monkeypatch.delenv("MISSED_CALL_SMS_USE_MESSAGING_SERVICE", raising=False)
+    monkeypatch.setenv("MISSED_CALL_FROM_NUMBER", "+15045550100")
+    monkeypatch.delenv("TWILIO_FROM_NUMBER", raising=False)
+    assert sec.send_caller_sms("+15045550142", "Hi") == "SMmsg"
+    assert "messaging_service_sid" not in sent[0]
+    assert sent[0]["from_"] == "+15045550100"
+
+
 def test_caller_text_uses_the_messaging_service_and_a_stop_line(env, monkeypatch):
     sent = []
 
@@ -429,6 +459,7 @@ def test_caller_text_uses_the_messaging_service_and_a_stop_line(env, monkeypatch
         messages = _Msgs()
 
     monkeypatch.setenv("TWILIO_MESSAGING_SERVICE_SID", "MG123")
+    monkeypatch.setenv("MISSED_CALL_SMS_USE_MESSAGING_SERVICE", "true")
     monkeypatch.setattr("services.outbound_contact.twilio_client", lambda: _Client())
     sid = sec.send_caller_sms("+15045550142", "Ryan will call you back soon.")
     assert sid == "SMmsg"
