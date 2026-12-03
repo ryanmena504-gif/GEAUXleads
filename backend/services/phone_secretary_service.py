@@ -847,16 +847,24 @@ def ryan_detail(session: CallSession) -> str:
 
 
 def send_caller_sms(to_e164: str, body: str) -> Optional[str]:
-    """One confirmation text. Uses the Messaging Service when that SID is set."""
+    """One confirmation text, sent right now from the shop number.
+
+    A Twilio Messaging Service can hold a message for its quiet-hours window
+    (one batch sat 10.8 hours and went out at 9:00 AM CT). A missed-call text
+    has to leave within seconds, so it goes straight from the shop number.
+    Set MISSED_CALL_SMS_USE_MESSAGING_SERVICE=true to route it through
+    TWILIO_MESSAGING_SERVICE_SID again (accepting quiet-hours holds).
+    """
     from services.outbound_contact import ensure_stop_line, from_number, twilio_client
 
     text = plain_text(ensure_stop_line(body), 320)
     kwargs: Dict[str, str] = {"to": to_e164, "body": text}
     service_sid = (os.environ.get("TWILIO_MESSAGING_SERVICE_SID") or "").strip()
-    if service_sid:
+    use_service = (os.environ.get("MISSED_CALL_SMS_USE_MESSAGING_SERVICE") or "").strip().lower() in {"1", "true", "yes"}
+    shop = from_number()
+    if service_sid and (use_service or not shop):
         kwargs["messaging_service_sid"] = service_sid
     else:
-        shop = from_number()
         if not shop:
             log.warning("Caller confirmation skipped: no from-number")
             return None
