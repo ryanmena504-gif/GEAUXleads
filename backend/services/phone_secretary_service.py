@@ -237,6 +237,7 @@ class CallSession:
         self.told_ryan_no_message = False
         self.forwarded_from = ""
         self.call_recording_url = ""
+        self.texted = False
 
     def transcript(self) -> str:
         lines = []
@@ -730,7 +731,9 @@ def owner_digits() -> set:
 
 
 def non_lead_digits() -> set:
-    found = set(_NON_LEAD_DEFAULTS)
+    from services.missed_call_queue import blocklist_digits
+
+    found = set(_NON_LEAD_DEFAULTS) | blocklist_digits()
     extra = os.environ.get("MISSED_CALL_SKIP_CONFIRMATION") or ""
     for part in extra.split(","):
         digits = caller_digits(part)
@@ -768,10 +771,20 @@ def caller_sms_block_reason(
         return "cooldown"
     from services.outbound_contact import opt_out_message
 
-    for lead in match_leads(digits, leads):
+    matched = match_leads(digits, leads)
+    for lead in matched:
         if opt_out_message(lead):
             return "opted out"
         if _confirmation_on_lead(lead, now):
+            return "cooldown"
+    if not matched:
+        # No lead to carry the history, so ask the Outreach Log. Keeps STOP
+        # and the 24-hour cooldown working across a redeploy.
+        from services import missed_call_queue as queue
+
+        if queue.opted_out(digits):
+            return "opted out"
+        if queue.auto_text_sent_within(digits, CONFIRM_COOLDOWN, now):
             return "cooldown"
     return None
 
@@ -969,18 +982,43 @@ def _looks_like_city(area: str) -> bool:
     return bool(text) and len(text) <= 40 and not any(ch.isdigit() for ch in text)
 
 
-def lead_fields(session: CallSession, when: datetime) -> Dict[str, Any]:
+SHORT_CALL_SECONDS = 20
+
+
+def _seconds(value: str) -> int:
+    try:
+        return int(float(str(value or "0").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def lead_priority(session: CallSession, *, human: bool = False) -> Tuple[str, int]:
+    """(Priority, Lead score). Hot needs a stated project. A short call with no
+    text and no human behind it never scores above Warm; no project never Hot."""
+    if not session.project:
+        return ("Warm", 60) if human else ("Cold", 20)
+    if (
+        not human
+        and not session.texted
+        and 0 < _seconds(session.duration) < SHORT_CALL_SECONDS
+    ):
+        return "Warm", 65
+    return PRIORITY_HOT, LEAD_SCORE
+
+
+def lead_fields(session: CallSession, when: datetime, *, human: bool = False) -> Dict[str, Any]:
     """Airtable field names that already exist. No new select options."""
+    priority, score = lead_priority(session, human=human)
     who = session.name or (format_phone(session.digits) if session.digits else "Inbound call")
     title = who if not session.project else f"{who} - {session.project}"
     fields: Dict[str, Any] = {
         "Leads Name": title[:200],
         "Status": STATUS_NEW,
-        "Priority": PRIORITY_HOT,
+        "Priority": priority,
         "Source": SOURCE_INBOUND,
         "Source category": SOURCE_CATEGORY,
         "Hunt status": HUNT_HUMAN,
-        "Lead score": LEAD_SCORE,
+        "Lead score": score,
         "Mission Override": MISSION_CALL,
         "Notes": _note(session, when),
         "Why lead matters": session.summary_line()[:1000],
@@ -1078,11 +1116,29 @@ def persist_call(
         _write_activity(svc, lead_id, "inbound_call", session.summary_line())
         _remember_phone(session.digits, str(lead_id))
         return str(lead_id)
+    if not session.project:
+        # A missed call with no project stated is not a lead. Park it; it
+        # becomes one if the caller texts a project or a person qualifies it.
+        _park_call(session, when)
+        return None
     fields = lead_fields(session, when)
     new_id = create_inbound_lead(fields)
     if new_id:
         _remember_phone(session.digits, new_id)
     return new_id
+
+
+def _park_call(session: CallSession, when: datetime) -> None:
+    from services import missed_call_queue as queue
+
+    bits = []
+    if session.duration:
+        bits.append(f"{_seconds(session.duration)}s")
+    bits.append("left a message" if session.left_details() else "hung up before speaking")
+    for label, url in (("rec", session.recording_url), ("call rec", session.call_recording_url)):
+        if url.startswith("http"):
+            bits.append(f"{label} {url}")
+    queue.park(queue.PARKED_CALL, session.digits, ", ".join(bits), when=when)
 
 
 def _write_fields(svc: Any, lead_id: str, updates: Dict[str, Any]) -> None:
@@ -1135,18 +1191,97 @@ def persist_text(
         summary = body[:160] or f"{len(media)} photo(s)"
         _write_activity(svc, str(lead_id), "inbound_sms", summary)
         return str(lead_id)
+    from services import missed_call_queue as queue
+
+    label, choice = _extract_project(body or "")
+    if not queue.describes_project(body, label):
+        # No project yet. Park the text; the follow-up text asks for one.
+        summary = (body or "photo")[:200]
+        for url in media:
+            summary += f" | Photo: {url}"
+        queue.park(queue.PARKED_TEXT, digits, summary, when=when)
+        return None
+    if queue.opted_out(digits):
+        return None
+    return _lead_from_text(digits, body, media, label, choice, when, note)
+
+
+def _lead_from_text(
+    digits: str,
+    body: str,
+    media: List[str],
+    label: str,
+    choice: str,
+    when: datetime,
+    note: str,
+    *,
+    human: bool = False,
+) -> Optional[str]:
+    """Create the Lead for a caller who texted a project (or was qualified)."""
+    from services import missed_call_queue as queue
+
+    shown = format_phone(digits)
     session = CallSession("", "+1" + digits, digits)
     session.spoke = True
-    session.project = "texted the shop"
-    session.turns.append({"role": "user", "text": body[:500] or "photo"})
-    fields = lead_fields(session, when)
-    fields["Notes"] = note
-    fields["Signal found"] = (body or "Inbound text")[:1000]
-    fields["Why lead matters"] = f"{shown} texted the shop number. Ryan should call them back."
+    session.texted = True
+    session.project = label or ("" if human and not body else "texted a project")
+    session.project_choice = choice
+    session.area = _area_in(body or "")
+    session.turns.append({"role": "user", "text": (body or "photo")[:500]})
+    fields = lead_fields(session, when, human=human)
+    earlier = queue.history(digits)
+    if earlier:
+        note = f"{note}\n\nEarlier, before this became a lead:\n" + "\n".join(earlier[-12:])
+    fields["Notes"] = note[:8000]
+    if human:
+        fields["Signal found"] = (body or "Marked qualified by hand")[:1000]
+        fields["Why lead matters"] = f"{shown} was marked qualified by hand. Ryan should call them back."
+    else:
+        fields["Signal found"] = (body or "Inbound text")[:1000]
+        fields["Why lead matters"] = f"{shown} texted a project. Ryan should call them back."
     new_id = create_inbound_lead(fields)
     if new_id:
         _remember_phone(digits, new_id)
     return new_id
+
+
+def qualify_number(
+    digits: Optional[str],
+    leads: List[Dict[str, Any]],
+    *,
+    name: str = "",
+    project: str = "",
+    note: str = "",
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """A human marks a parked number qualified. Returns what happened."""
+    if not digits or len(digits) != 10:
+        return {"ok": False, "error": "need a 10-digit phone number"}
+    if _skip_lead(digits):
+        return {"ok": False, "error": "blocklisted number"}
+    from services import missed_call_queue as queue
+    from services.outbound_contact import opt_out_message
+
+    matches = match_leads(digits, leads)
+    if any(opt_out_message(lead) for lead in matches) or queue.opted_out(digits) or digits in _opt_outs:
+        return {"ok": False, "error": "opted out"}
+    if matches or _known_phone(digits):
+        return {"ok": True, "created": False, "lead_id": str((matches[0].get("id") if matches else _known_phone(digits)) or "")}
+    when = now or datetime.now(NEW_ORLEANS)
+    label, choice = _extract_project(project or "")
+    stamp = when.astimezone(NEW_ORLEANS).strftime("%-I:%M %p")
+    lines = [f"Marked qualified by hand at {stamp} CT for {format_phone(digits)}."]
+    if name:
+        lines.append(f"Name: {name[:80]}")
+    if project:
+        lines.append(f"Project: {project[:200]}")
+    if note:
+        lines.append(note[:500])
+    lead_id = _lead_from_text(
+        digits, project, [], label or (project[:60] if project else ""), choice, when,
+        "\n".join(lines), human=True,
+    )
+    return {"ok": bool(lead_id), "created": bool(lead_id), "lead_id": lead_id}
 
 
 # ---------------------------------------------------------------- finish the call
@@ -1274,6 +1409,11 @@ def _add_transcription(
                 prior = ""
         _write_fields(svc, session.lead_id, {"notes": f"{prior}\n\n{line}".strip()})
         _write_activity(svc, session.lead_id, "voicemail", session.transcription[:240])
+    if not session.lead_id and session.transcription:
+        from services import missed_call_queue as queue
+
+        extra = f" | rec {session.recording_url}" if session.recording_url.startswith("http") else ""
+        queue.park(queue.PARKED_VOICEMAIL, session.digits, session.transcription[:500] + extra, when=when)
     follow = None
     if session.told_ryan_no_message and (session.transcription or session.recording_url):
         shown = format_phone(session.digits) if session.digits else "a caller"
@@ -1344,7 +1484,10 @@ def _texted_recently(digits: str, leads: List[Dict[str, Any]], now: datetime) ->
         blob = str(lead.get("activity_log_raw") or "") + "\n" + str(lead.get("notes") or "")
         if "caller confirmation SMS" in blob:
             return True
-    return False
+    # A parked caller has no lead; the Outreach Log holds the text we sent.
+    from services import missed_call_queue as queue
+
+    return queue.auto_text_sent_within(digits, timedelta(days=7), now)
 
 
 def _followed_up(digits: str, leads: List[Dict[str, Any]]) -> bool:
@@ -1355,7 +1498,11 @@ def _followed_up(digits: str, leads: List[Dict[str, Any]]) -> bool:
         blob = str(lead.get("activity_log_raw") or "") + "\n" + str(lead.get("notes") or "")
         if _FOLLOWUP_MARKER in blob:
             return True
-    return False
+    from services import missed_call_queue as queue
+
+    return queue.auto_text_sent_within(
+        digits, timedelta(days=3650), label="Text-first follow-up"
+    )
 
 
 def missing_pieces(digits: str, body: str, media: List[str], leads: List[Dict[str, Any]]) -> List[str]:

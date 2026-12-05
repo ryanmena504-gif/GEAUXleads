@@ -120,6 +120,18 @@ def handle_inbound(
             contact.mark_sms_opt_out(svc, lead_id, sid)
         elif action == "start":
             contact.mark_sms_opt_in(svc, lead_id, sid)
+    if action and digits and not matches:
+        # A STOP or START from a number with no lead: keep it in the Outreach
+        # Log so the next missed call from them still respects it.
+        try:
+            from services import missed_call_queue as queue
+
+            queue.park(
+                queue.PARKED_TEXT, digits,
+                queue.STOP_NOTE if action == "stop" else queue.START_NOTE,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Parking STOP/START failed: %s", type(exc).__name__)
     if action:
         _stop_followup_clock(matches, svc)
         log.info("Inbound SMS action=%s matches=%s", action, len(matches))

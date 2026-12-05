@@ -18,6 +18,10 @@ Flow (one call = at most one SMS, at most one paid research call):
 5. One SMS to Ryan's cell through the Twilio REST API. Never retried; a
    failure is logged and the call is dropped.
 
+A missed call no longer creates a Lead: it is parked in the Outreach Log and
+becomes a Lead only when the caller texts a project or a person qualifies it
+(services/missed_call_queue.py).
+
 handle_missed_call still texts only MISSED_CALL_NOTIFY_NUMBER (Ryan).
 The phone secretary (services/phone_secretary_service.py) is what talks
 to the caller, writes the inbound lead, and sends the caller's
@@ -44,6 +48,9 @@ Settings (Render > API service > Environment):
     MISSED_CALL_WEBHOOK_URL     exact public URL Twilio calls; set it so the
                                 signature check matches behind Render's proxy
     MISSED_CALL_APP_URL         frontend base for the lookup link
+    MISSED_CALL_BLOCKLIST       comma list of numbers that never create a record
+                                or get a text (defaults live in
+                                services/missed_call_queue.py)
 """
 from __future__ import annotations
 

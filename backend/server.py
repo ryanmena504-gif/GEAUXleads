@@ -3508,6 +3508,47 @@ async def twilio_sms_inbound(request: Request):
 
 
 # ============================================================================
+# Missed-call queue (services/missed_call_queue.py). Behind the app password.
+# A missed call is parked, not a lead. A person turns a parked number into a
+# Lead here (or the caller texts a project and it happens on its own).
+# ============================================================================
+class MissedCallQualifyBody(BaseModel):
+    phone: str
+    name: Optional[str] = None
+    project: Optional[str] = None
+    note: Optional[str] = None
+
+
+@api_router.post("/missed-calls/qualify")
+async def missed_call_qualify(body: MissedCallQualifyBody):
+    """Mark a parked missed-call number qualified: creates its Lead (Warm, or Hot
+    when a project is given). Refuses blocklisted and opted-out numbers."""
+    from services import phone_secretary_service as secretary
+    from services.field_norm import phone_digits
+
+    digits = phone_digits(body.phone)
+    digits = digits[-10:] if digits else ""
+    svc = get_opportunity_service()
+    leads = await _bg(svc.all) if hasattr(svc, "all") else []
+    result = await _bg(
+        lambda: secretary.qualify_number(
+            digits, leads, name=body.name or "", project=body.project or "", note=body.note or "",
+        )
+    )
+    if not result.get("ok"):
+        return JSONResponse(status_code=422, content=result)
+    return result
+
+
+@api_router.get("/missed-calls/blocklist")
+async def missed_call_blocklist():
+    """Numbers that never create a record (defaults plus MISSED_CALL_BLOCKLIST)."""
+    from services.missed_call_queue import blocklist_digits
+
+    return {"count": len(blocklist_digits()), "numbers": sorted(blocklist_digits())}
+
+
+# ============================================================================
 # Same-day lock-in (services/lockin_service.py). Behind the app password.
 # ============================================================================
 class LockinBookedBody(BaseModel):
