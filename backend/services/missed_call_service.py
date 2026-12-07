@@ -2,7 +2,7 @@
 number, Twilio asks this API what to do, and Ryan gets one text about who
 called.
 
-Flow (one call = at most one SMS, at most one paid research call):
+Flow (one call texts Ryan only for a real lead or an urgent call):
 
 1. Ryan's carrier forwards a no-answer / busy / unreachable call to the
    Twilio number (free conditional call forwarding on his cell plan).
@@ -12,11 +12,14 @@ Flow (one call = at most one SMS, at most one paid research call):
 3. The work matches the caller's number against Contact phone / Phone
    number on the cached lead list (the same single-download reader every
    other screen uses; no extra Airtable pages).
-4. No match: one Perplexity "caller_lookup" call, under a small daily cap,
-   skipped for a number already looked up today, and switched off for the
-   rest of the day after the first failure. Never retried.
-5. One SMS to Ryan's cell through the Twilio REST API. Never retried; a
-   failure is logged and the call is dropped.
+4. Ryan's SMS goes out only when that number is a real lead, or the call
+   itself is urgent (a leak, a flood, "ASAP", and the same words on a
+   voicemail or the intake timeline). Unknown callers, hidden caller ID,
+   and the old auto-created missed-call rows do not text him. Perplexity
+   is not called: it only existed to fill that unknown-caller text.
+5. When a text is sent, it is one SMS through the Twilio REST API. Never
+   retried; a failure is logged and the call is dropped. STOP and Do Not
+   Contact never get an alert, even when the words are urgent.
 
 A missed call no longer creates a Lead: it is parked in the Outreach Log and
 becomes a Lead only when the caller texts a project or a person qualifies it
@@ -501,6 +504,124 @@ def send_sms(body: str) -> Optional[str]:
         return None
 
 
+# ---------------------------------------------------------------- who is worth an alert
+# There is no "Urgent" column. Priority is Hot / Warm / Cold (fit, not
+# urgency — the Dec 3 missed-call rows were created Hot). The intake form's
+# Timeline choice "ASAP" is stored in the lead's notes. A call, voicemail,
+# or text is urgent when it says so in plain words.
+_URGENT_RE = re.compile(
+    r"\b(?:urgent|emergenc(?:y|ies)|asap|leak\w*|flood(?:ing|ed|s)?|water\s+damage)\b",
+    re.I,
+)
+# The public intake form stores this in the lead notes. There is no
+# separate urgency column.
+_TIMELINE_ASAP = re.compile(r"timeline\s*[:|]\s*asap\b", re.I)
+_DNC_NOTE = re.compile(r"\b(?:do not contact|do not call|don'?t call|dnc)\b", re.I)
+_JUNK_SIGNAL = {"inbound phone call", "inbound call"}
+_INBOUND_SOURCES = {"", "other", "inbound call", "phone/text", "missed call"}
+
+
+def text_is_urgent(text: str) -> bool:
+    """True when the words themselves ask for a fast call-back."""
+    return bool(_URGENT_RE.search(text or ""))
+
+
+def urgent_excerpt(text: str, window: int = 80) -> str:
+    """A short slice around the urgency words, or "" when there are none."""
+    match = _URGENT_RE.search(text or "")
+    if not match:
+        return ""
+    start = max(0, match.start() - 40)
+    return (text or "")[start:match.end() + window].strip()
+
+
+def lead_is_urgent(lead: Dict[str, Any]) -> bool:
+    """True when this lead is already marked urgent.
+
+    Priority Hot / Warm / Cold is a fit score, not urgency. An explicit
+    priority value that says "urgent", or the intake form's Timeline ASAP,
+    is. Old call notes are not: a quoted "emergency" on a junk row would
+    page Ryan on every later hang-up. The current call, voicemail, or text
+    is judged on its own words.
+    """
+    priority = str(lead.get("priority_raw") or lead.get("priority") or "")
+    if text_is_urgent(priority):
+        return True
+    return bool(_TIMELINE_ASAP.search(_why(lead)))
+
+
+def _signal(lead: Dict[str, Any]) -> str:
+    return str(lead.get("signal_type") or lead.get("signal_found") or "").strip().lower()
+
+
+def _why(lead: Dict[str, Any]) -> str:
+    return "\n".join(
+        str(lead.get(key) or "")
+        for key in ("recommendation_reason", "why_lead_matters", "notes")
+    )
+
+
+def is_junk_missed_call_lead(lead: Dict[str, Any]) -> bool:
+    """True for an auto-created missed-call stub, not a real lead.
+
+    Before Dec 4 the phone path (and the Make scenario beside it) wrote a
+    Leads row for every missed call: Source "Other ", Signal found
+    "Inbound phone call", often Priority Hot / score 90, name equal to the
+    phone number, no project. The Dec 4 cleanup rewrote those to Cold and
+    put "missed-call cleanup" / "Not a lead unless they text a project" in
+    Why lead matters. A later stated project, or a hand qualification,
+    makes the row real.
+    """
+    blob = _why(lead).lower()
+    if "qualified by hand" in blob:
+        return False
+    try:
+        from services.ai_call_service import stated_project
+
+        if stated_project(lead):
+            return False
+    except Exception:  # noqa: BLE001 - a stub with no readable project stays a stub
+        pass
+    cleanup = "missed-call cleanup" in blob or "not a lead unless" in blob
+    stub = _signal(lead) in _JUNK_SIGNAL
+    if not cleanup and not stub:
+        return False
+    source = str(lead.get("source") or "").strip().lower()
+    return cleanup or source in _INBOUND_SOURCES
+
+
+def real_lead_matches(matches: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Lead matches that should text Ryan. Junk missed-call stubs drop out."""
+    return [lead for lead in matches if not is_junk_missed_call_lead(lead)]
+
+
+def alerts_suppressed(digits: Optional[str], leads: List[Dict[str, Any]]) -> bool:
+    """STOP or Do Not Contact. Urgency does not override this."""
+    if digits:
+        from services.missed_call_queue import opted_out
+
+        if opted_out(digits):
+            return True
+        try:
+            from services.phone_secretary_service import _opt_outs
+
+            if digits in _opt_outs:
+                return True
+        except Exception:  # noqa: BLE001 - the in-memory set is an extra, not the record
+            pass
+    from services.outbound_contact import opt_out_message
+
+    for lead in leads or []:
+        try:
+            if opt_out_message(lead):
+                return True
+        except Exception:  # noqa: BLE001 - a sparse row still counts if the notes say DNC
+            pass
+        if _DNC_NOTE.search(_why(lead)):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------- the job
 ResearchFn = Callable[[str, str], Awaitable[Dict[str, Any]]]
 LeadsFn = Callable[[], Awaitable[List[Dict[str, Any]]]]
@@ -517,28 +638,33 @@ async def handle_missed_call(
     budget: Optional[ResearchBudget] = None,
     detail: str = "",
 ) -> Dict[str, Any]:
-    """Match, maybe research once, text Ryan once. Returns what happened."""
-    budget = budget or _budget
+    """Text Ryan only for a real lead or an urgent call. Never researches.
+
+    `research` and `budget` stay in the signature so existing callers keep
+    working. Unknown numbers used to spend one Perplexity lookup to fill
+    the "who is this" text. That text is no longer sent, so the lookup is
+    not made.
+    """
+    del research, budget  # kept for callers; no longer spent
     send = send or send_sms
     now = now or datetime.now(NEW_ORLEANS)
-    day = now.astimezone(NEW_ORLEANS).date().isoformat()
     caller = str(params.get("From") or "")
     digits = caller_digits(caller)
-    result: Dict[str, Any] = {"call_sid": params.get("CallSid"), "matched": 0,
-                              "researched": False, "sms_sid": None}
+    result: Dict[str, Any] = {
+        "call_sid": params.get("CallSid"),
+        "matched": 0,
+        "researched": False,
+        "sms_sid": None,
+        "outcome": "no alert",
+    }
 
     notify = caller_digits(_env("MISSED_CALL_NOTIFY_NUMBER"))
-    if digits and notify and digits == notify:
-        # Carrier sent Ryan's own number as caller ID: forwarding hid the
-        # real caller. Say so instead of looking Ryan up.
-        body = _clip(
-            f"Missed call {now.astimezone(NEW_ORLEANS).strftime('%-I:%M %p')} CT. "
-            "Your carrier passed your own number as caller ID, so the real "
-            "caller is hidden. Check your recent calls."
-        )
-        result["sms_sid"] = send(body)
-        result["outcome"] = "caller id hidden by forwarding"
-        return result
+    forwarded_hidden = bool(digits and notify and digits == notify)
+    hidden = forwarded_hidden or digits is None
+    if forwarded_hidden:
+        # Carrier sent Ryan's own number. The real caller is unknown, so
+        # don't look his lead up and don't text him unless the call is urgent.
+        digits = None
 
     leads: List[Dict[str, Any]] = []
     if digits:
@@ -547,42 +673,54 @@ async def handle_missed_call(
         except Exception as e:  # noqa: BLE001
             log.warning("Missed-call lead lookup failed: %s", str(e)[:200])
     matches = match_leads(digits, leads)
-    result["matched"] = len(matches)
+    real = real_lead_matches(matches)
+    result["matched"] = len(real)
 
-    research_name: Optional[str] = None
-    research_note = ""
-    if not matches and digits:
-        research_name = budget.cached(digits, day)
-        if research_name is None:
-            verdict = budget.claim(digits, day, research_daily_cap()) if research else "research off"
-            if verdict == "ok":
-                result["researched"] = True
-                try:
-                    out = await research("caller_lookup", f"+1{digits}")  # type: ignore[misc]
-                    research_name = parse_caller(out.get("answer") or "")
-                    budget.remember(digits, day, research_name)
-                    if not research_name:
-                        research_note = "Web: nothing public on this number"
-                except Exception as e:  # noqa: BLE001 - one try, then stop for the day
-                    budget.trip(day)
-                    log.warning("Missed-call research failed, not retrying: %s %s",
-                                type(e).__name__, str(e)[:200])
-                    research_note = "Web lookup failed (not retried)"
-            elif verdict != "already looked up today":
-                research_note = f"Web lookup skipped: {verdict}"
+    if digits and alerts_suppressed(digits, matches):
+        result["outcome"] = "opted out"
+        return result
 
+    urgent = text_is_urgent(detail) or text_is_urgent(str(params.get("TranscriptionText") or ""))
+    if not urgent:
+        urgent = any(lead_is_urgent(lead) for lead in matches)
+        if urgent and not text_is_urgent(detail):
+            for lead in matches:
+                if not lead_is_urgent(lead):
+                    continue
+                priority = str(lead.get("priority_raw") or lead.get("priority") or "")
+                mark = _TIMELINE_ASAP.search(_why(lead))
+                line = mark.group(0) if mark else f"Priority: {priority}"
+                detail = f"{detail}\n{line}".strip() if detail else line
+                break
+    if not real and not urgent:
+        if hidden:
+            result["outcome"] = (
+                "caller id hidden by forwarding" if forwarded_hidden else "hidden caller"
+            )
+        elif matches:
+            result["outcome"] = "junk lead"
+        else:
+            result["outcome"] = "unknown caller"
+        return result
+
+    shown_caller = "" if hidden else caller
     body = build_sms(
-        caller=caller,
-        digits=digits,
+        caller=shown_caller,
+        digits=None if hidden else digits,
         when=now,
-        lead=matches[0] if matches else None,
-        extra_matches=max(0, len(matches) - 1),
-        carrier_name=str(params.get("CallerName") or "").strip(),
-        research_name=research_name,
-        research_note=research_note,
-        app_url=_env("MISSED_CALL_APP_URL", DEFAULT_APP_URL),
+        lead=real[0] if real else None,
+        extra_matches=max(0, len(real) - 1),
+        carrier_name="" if hidden else str(params.get("CallerName") or "").strip(),
+        app_url="" if hidden else _env("MISSED_CALL_APP_URL", DEFAULT_APP_URL),
         detail=detail,
     )
+    if urgent:
+        body = _clip("URGENT " + body, 450 if detail else SMS_MAX_CHARS)
+    if forwarded_hidden and urgent:
+        body = _clip(
+            "URGENT missed call. Caller ID was hidden by forwarding.\n" + (detail or body),
+            450,
+        )
     result["sms_sid"] = send(body)
-    result["outcome"] = "matched" if matches else "unknown caller"
+    result["outcome"] = "matched" if real else "urgent"
     return result
