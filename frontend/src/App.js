@@ -26,6 +26,8 @@ const WarmupScoreboard = lazy(() => import("@/pages/WarmupScoreboard"));
 const DoorHangerRoute = lazy(() => import("@/pages/DoorHangerRoute"));
 const Intake = lazy(() => import("@/pages/Intake"));
 const IntakeAvailability = lazy(() => import("@/pages/IntakeAvailability"));
+const Quotes = lazy(() => import("@/pages/Quotes"));
+const CustomerQuote = lazy(() => import("@/pages/CustomerQuote"));
 
 function App() {
   return (
@@ -35,10 +37,12 @@ function App() {
           <Route path="/start/:token" element={<Suspense fallback={null}><Intake /></Suspense>} />
           <Route path="/start/:token/reschedule" element={<Suspense fallback={null}><Intake mode="reschedule" /></Suspense>} />
           <Route path="/start/:token/photos" element={<Suspense fallback={null}><Intake mode="photos" /></Suspense>} />
+          <Route path="/q/:token" element={<Suspense fallback={null}><CustomerQuote /></Suspense>} />
           <Route element={<LockScreen><AppLayout /></LockScreen>}>
             <Route path="/" element={<CommandCenter />} />
             <Route path="/opportunities" element={<Opportunities />} />
             <Route path="/opportunities/:id" element={<OpportunityDetail />} />
+            <Route path="/quotes" element={<Quotes />} />
             <Route path="/missions" element={<Missions />} />
             <Route path="/scoreboard/warming" element={<WarmupScoreboard />} />
             <Route path="/relationships" element={<Relationships />} />

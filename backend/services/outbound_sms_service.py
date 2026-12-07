@@ -36,7 +36,8 @@ def prepare_body(body: str) -> str:
     return contact.ensure_stop_line(text)
 
 
-def send_text(lead: Dict[str, Any], body: str) -> Dict[str, str]:
+def send_text(lead: Dict[str, Any], body: str, *, track: bool = True) -> Dict[str, str]:
+    """Send an SMS; tracking adds the outreach-log write and status callback."""
     text = prepare_body(body)
     shop = contact.from_number()
     destination = contact.lead_e164(lead)
@@ -48,7 +49,7 @@ def send_text(lead: Dict[str, Any], body: str) -> Dict[str, str]:
             to=destination,
             from_=shop,
             body=text,
-            status_callback=contact.public_url("/api/twilio/sms/status", query),
+            **({"status_callback": contact.public_url("/api/twilio/sms/status", query)} if track else {}),
         )
     except Exception as exc:  # noqa: BLE001
         contact.log_provider("Outbound SMS", exc)
@@ -58,10 +59,11 @@ def send_text(lead: Dict[str, Any], body: str) -> Dict[str, str]:
     if not sid:
         raise contact.ProviderError("Twilio did not send the text.")
     log.info("Outbound SMS placed lead=%s sid=%s", lead.get("id"), sid)
-    from services.send_log import log_send
+    if track:
+        from services.send_log import log_send
 
-    log_send(channel="sms", to=destination, label=f"Text sent from the app: {text[:140]}",
-             lead_id=str(lead.get("id") or ""), sid=sid, kind="lead follow-up")
+        log_send(channel="sms", to=destination, label=f"Text sent from the app: {text[:140]}",
+                 lead_id=str(lead.get("id") or ""), sid=sid, kind="lead follow-up")
     return {"sid": sid, "status": status, "body": text}
 
 

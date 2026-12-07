@@ -1,0 +1,42 @@
+{
+  "version": "EXAMPLE-NOT-FOR-USE",
+  "deposit_pct": 0.5,
+  "min_job_total": 10,
+  "quote_valid_days": 30,
+  "exclusions": ["Plumbing by a licensed plumber", "Glass or enclosure", "Fixtures", "Haul-off"],
+  "jobs": {
+    "stable_tub_to_shower": {
+      "label": "Tub-to-shower (checked and stable substrate)",
+      "kind": "package",
+      "open": 15,
+      "floor": 12,
+      "cap_sqft": 25,
+      "over_sqft_rate": 0.5,
+      "over_sqft_floor": 0.4,
+      "walkthrough_only": true,
+      "airtable_job_type": "tub-to-shower"
+    },
+    "microcement_shower": {
+      "label": "Microcement shower",
+      "kind": "sqft",
+      "open_per_sqft": 0.3,
+      "floor_per_sqft": 0.2,
+      "min_sqft": 20,
+      "airtable_job_type": "microcement shower"
+    },
+    "venetian_plaster": {
+      "label": "Venetian plaster",
+      "kind": "sqft",
+      "open_per_sqft": 0.25,
+      "floor_per_sqft": 0.2,
+      "min_sqft": 25,
+      "airtable_job_type": "Venetian plaster"
+    }
+  },
+  "add_ons": {
+    "haul_off": {"label": "Haul-off", "open": 2, "floor": 1}
+  },
+  "complexity": {
+    "detailed": {"label": "Detailed finish", "multiplier": 1.1}
+  }
+}

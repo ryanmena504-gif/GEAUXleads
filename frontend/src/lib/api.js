@@ -29,6 +29,15 @@ export const api = {
   sendIntakeLink: (id) => client.post("/intake/lead/" + encodeURIComponent(id) + "/send").then((r) => r.data),
   intakeAvailability: () => client.get("/intake/admin/availability").then((r) => r.data),
   saveIntakeAvailability: (schedule) => client.put("/intake/admin/availability", schedule).then((r) => r.data),
+  quoteOptions: () => client.get("/quotes/options").then((r) => r.data),
+  quoteLead: (id) => client.get("/quotes/lead/" + encodeURIComponent(id)).then((r) => r.data),
+  quotePhoto: (url, signal) => client.get(new URL(url).pathname.replace(/^\/api/, ""), { responseType: "blob", signal }).then((r) => r.data),
+  listQuotes: () => client.get("/quotes").then((r) => r.data),
+  getQuote: (id) => client.get("/quotes/" + id).then((r) => r.data),
+  estimateQuote: (data) => client.post("/quotes/estimate", data).then((r) => r.data),
+  saveQuote: (id, data) => (id ? client.put("/quotes/" + id, data) : client.post("/quotes", data)).then((r) => r.data),
+  sendQuote: (id, data) => client.post("/quotes/" + id + "/send", data).then((r) => r.data),
+  confirmQuoteDeposit: (id, data) => client.post("/quotes/" + id + "/deposit", data).then((r) => r.data),
   listOpportunities: (params = {}) =>
     client.get("/opportunities", { params }).then((r) => r.data),
   getOpportunity: (id, { fresh = false } = {}) =>
