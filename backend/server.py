@@ -27,7 +27,7 @@ from services.user_settings_service import (
     DEFAULTS as USER_SETTINGS_DEFAULTS,
 )
 from services.airtable_settings_service import AirtableSettingsError
-from services import intake_delivery, intake_routes, intake_store
+from services import intake_delivery, intake_routes, intake_store, quote_routes
 from services.field_norm import (
     is_valid_email,
     is_valid_phone,
@@ -162,6 +162,7 @@ logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("bloodhound")
 logging.getLogger("uvicorn.access").addFilter(intake_routes.RedactIntakeToken())
+logging.getLogger("uvicorn.access").addFilter(quote_routes.RedactQuoteToken())
 
 
 async def _bg(fn, /, *args, **kwargs):
@@ -3853,6 +3854,7 @@ async def twilio_ai_call_status(request: Request, background: BackgroundTasks):
 # so any @api_router route defined below an earlier call was never served
 # (outreach queue, fresh-intel, portfolio-check, outreach-write all 404'd).
 api_router.include_router(intake_routes.router)
+api_router.include_router(quote_routes.router)
 app.include_router(api_router)
 
 
@@ -3871,6 +3873,10 @@ async def require_app_password(request: Request, call_next):
         return await call_next(request)
     if intake_routes.password_exempt(path):
         return await call_next(request)
+    if path.startswith(quote_routes.PREFIX):
+        if quote_routes.public_path(path, request.method):
+            return await call_next(request)
+        return quote_routes.not_found()
     from services.access_control import (
         is_lockin_booked_path, is_twilio_signed_path, lockin_webhook_ok,
         password_failure, presented_app_password,

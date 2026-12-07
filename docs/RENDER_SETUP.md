@@ -2,6 +2,62 @@
 
 The site refuses every lead, draft, research call, and send until `APP_PASSWORD` is set. That is on purpose. `/api/health` still answers, so a lock is not a crash.
 
+## Post-walkthrough quotes and deposits
+
+Set the private rate card on the **existing API service**
+`srv-db2a3qnlot8c73eeufp0` (`https://geauxleads.onrender.com`). The repo's
+`render.yaml` configures only the morning-research cron. Do not apply a
+blueprint that recreates the API or the static website.
+
+| Setting | How to configure |
+| --- | --- |
+| `RATE_CARD_FILE` (new) | Add the private JSON as a Render Secret File and set this env var to its absolute path. See `backend/config/rate_card.example.json` for the schema, not for rates. |
+| `RATE_CARD_JSON` (new, alternative) | Paste the private JSON into a Render secret environment variable. If both are set, this takes precedence. Real rates must not be committed. |
+| `CASHAPP_URL` / `CASHAPP_HANDLE`, `VENMO_URL` / `VENMO_HANDLE` | Existing payment settings. Set Ryan's real Cash App and Venmo destinations. The quote page shows the available options only after signing. It never uses Square. |
+| `APP_PASSWORD`, `MONGO_URL`, `DB_NAME` | Existing admin password and MongoDB. The app stores quote versions, signatures, payment confirmations, and their audit events in `quotes`. Restrict database access and backups to authorized operators. |
+| `PUBLIC_APP_URL`, `PUBLIC_BACKEND_URL` | Existing frontend and API origins used for links and project photos. Ensure the static site rewrites `/q/*` to `/index.html`. Set `X-Robots-Tag: noindex, nofollow, noarchive` and `Referrer-Policy: no-referrer` for `/q/*` in Render static-site headers so they also apply before React loads. |
+| `AIRTABLE_ENABLED`, `AIRTABLE_API_KEY`, `AIRTABLE_BASE_ID`; existing Twilio settings | Enable Airtable and grant the existing key data read/write plus schema read to the leads base. Use the shop's existing Twilio number and credentials. |
+
+The card requires a version, minimum job total, and priced job definitions.
+Use package opening/floor totals with optional square-foot cap and overage
+rates, or opening/floor rates per square foot with an optional minimum billable
+size. Package overage above a cap requires an explicit rate; its floor defaults
+to the overage rate when omitted. Walkthrough-only packages require a checked,
+stable substrate. Add-ons and complexity can affect pricing only if configured.
+Actual area and internal materials cost are not used to invent a labor/materials split.
+For money, the server rounds opening line amounts and the deposit half up to
+the cent, rounds required line floors up to the cent, then compares the
+proposed total against both the sum of line floors and the minimum job total.
+The card must supply a fractional `deposit_pct` before a quote can be sent.
+A quote expires after the end of its stated valid-through date in Chicago
+(30 days after the estimate date by default).
+
+Under **Quotes**, pick a lead, enter the walked scope, compute and save a draft,
+then send the private link. A below-floor quote requires a checked override and
+a reason. Customers sign the frozen quote and use its quote number as the
+payment memo. Confirm the deposit **only after verifying receipt** in Venmo or
+Cash App; payment cannot be verified from an inbound text or by the quote page.
+Sending the private quote does not write to Airtable. Quote texts do not use
+the shared Outreach Log or status callback; their send result is kept on the
+Mongo quote without storing the customer link. Confirmation records the receipt
+exactly once and attempts the Airtable update
+and one customer text. Check the **Delivery** results and reconcile any failed
+or blocked side effect manually; pressing Confirm again does not repeat them.
+
+No Airtable schema changes are needed beyond existing fields. Confirm that
+Jobs can write `deposit received` and that Leads has the linked Jobs field,
+Job won checkbox, and Activity Log. A live walkthrough Jobs row is reused
+when linked. The app does not write margin formulas or Current Queue, and
+does not mark a deposit as Closed revenue.
+
+For local testing, use an isolated Mongo database with a disposable copy of
+the example card and local `PUBLIC_APP_URL` / `PUBLIC_BACKEND_URL`. Run
+`pytest tests/unit -q --tb=short` from `backend` and
+`npm test -- --watchAll=false --ci` plus
+`CI=true npm run build` from `frontend`. The quotes unit tests mock Airtable
+and Twilio. Do not enable live credentials or send to customers when using the
+example card.
+
 ## Public intake and walkthroughs
 
 On **API service `srv-db2a3qnlot8c73eeufp0`**, set:

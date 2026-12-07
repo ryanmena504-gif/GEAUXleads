@@ -86,3 +86,4 @@ credentials.json
 .env
 .env.*
 *.env
+/backend/config/rate_card.json

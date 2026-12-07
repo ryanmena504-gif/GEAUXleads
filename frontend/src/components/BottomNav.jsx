@@ -14,6 +14,7 @@ import {
   Sliders,
   Search,
   DoorOpen,
+  FileText,
 } from "lucide-react";
 import {
   Sheet,
@@ -59,6 +60,7 @@ const moreSections = [
   {
     heading: "Tools",
     items: [
+      { to: "/quotes", label: "Quotes", icon: FileText },
       { to: "/door-hangers", label: "Door-hanger route", icon: DoorOpen },
       { to: "/scoreboard/warming", label: "Warm-up Scoreboard", icon: TrendingUp },
       { to: "/lookup", label: "Phone Lookup", icon: Search },

@@ -11,6 +11,7 @@ import {
   Bug,
   Settings as SettingsIcon,
   DoorOpen,
+  FileText,
 } from "lucide-react";
 import GeauxLogo from "@/components/GeauxLogo";
 import LiveRefreshIndicator from "@/components/LiveRefreshIndicator";
@@ -22,6 +23,7 @@ import LiveRefreshIndicator from "@/components/LiveRefreshIndicator";
 const nav = [
   { to: "/", label: "Home", icon: LayoutDashboard, code: "CC" },
   { to: "/opportunities", label: "Opportunities", icon: Crosshair, code: "OP" },
+  { to: "/quotes", label: "Quotes", icon: FileText, code: "QU" },
   { to: "/missions", label: "Today's Missions", icon: Target, code: "MS" },
   { to: "/door-hangers", label: "Door-hanger route", icon: DoorOpen, code: "DH" },
   { to: "/relationships", label: "Relationships", icon: Network, code: "RE", preview: true },

@@ -1,0 +1,21 @@
+.customer-quote { min-height: 100dvh; background: #fff; color: #131313; padding: 1.25rem; text-align: left; color-scheme: light; }
+.customer-quote article { width: min(100%, 42rem); margin-inline: auto; }
+.customer-quote header { border-bottom: 3px solid; padding-block: .75rem 1rem; }
+.customer-quote header strong { display: block; font-size: 1.4rem; }
+.customer-quote header span, .customer-quote-number { font-weight: 750; letter-spacing: .045em; text-transform: uppercase; font-size: .78rem; }
+.customer-quote a { text-decoration: underline; overflow-wrap: anywhere; }
+.customer-quote h1 { font-size: clamp(2rem, 7vw, 3.5rem); line-height: 1.05; font-weight: 900; }
+.customer-quote h2 { font-size: 1.25rem; font-weight: 800; margin-bottom: .5rem; }
+.customer-quote p { margin-block: .75rem; }
+.customer-quote section, .customer-quote form { border-top: 1px solid #bbb; padding-block: 1rem; }
+.customer-quote section:first-of-type { margin-top: 1rem; }
+.customer-quote dl > div { display: flex; justify-content: space-between; gap: 1rem; padding-block: .3rem; }
+.customer-quote dd { white-space: nowrap; }
+.customer-quote ul { padding-left: 1.25rem; list-style: disc; }
+.customer-quote form { display: grid; gap: .75rem; justify-items: start; }
+.customer-quote input[type=text] { display: block; border: 1px solid; border-radius: .25rem; padding: .625rem; margin-top: .35rem; font-size: 1rem; }
+.customer-quote button, .customer-quote-pay a { background: #131313; color: white; padding: .7rem 1rem; border-radius: .3rem; font-weight: 750; }
+.customer-quote button:disabled { opacity: .5; }
+.customer-quote-pay { display: flex; flex-wrap: wrap; gap: .5rem; }
+.customer-quote-photos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: .5rem; }
+.customer-quote-photos img { width: 100%; max-height: 24rem; object-fit: contain; }
