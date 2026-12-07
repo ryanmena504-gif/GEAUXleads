@@ -10,7 +10,8 @@ caller has had a chance to talk.
 
 After the call:
   * one inbound lead is written with fields that already exist
-  * Ryan gets one SMS (the same missed-call text, plus what was said)
+  * Ryan gets one SMS when the caller is already a real lead, or what was
+    said is urgent. A hang-up from an unknown number does not text him.
   * the caller gets one confirmation text, unless they are Ryan, a known
     non-lead, opted out, or already texted in the last 24 hours
 
@@ -47,6 +48,8 @@ from services.missed_call_service import (
     say_voice,
     secretary_url,
     send_sms,
+    text_is_urgent,
+    urgent_excerpt,
 )
 
 log = logging.getLogger("bloodhound.phone_secretary")
@@ -238,6 +241,9 @@ class CallSession:
         self.forwarded_from = ""
         self.call_recording_url = ""
         self.texted = False
+        self.ryan_alerted = False
+        self.ryan_suppressed = False
+        self.urgent_alerted = False
 
     def transcript(self) -> str:
         lines = []
@@ -276,6 +282,12 @@ def reset_state() -> None:
         _opt_outs.clear()
         _phone_leads.clear()
         _followups.clear()
+    try:
+        from services.outbound_sms_service import reset_inbound_alerts
+
+        reset_inbound_alerts()
+    except Exception:  # noqa: BLE001 - tests that never text still reset the calls
+        pass
 
 
 def remember_opt_out(digits: Optional[str]) -> None:
@@ -1322,6 +1334,10 @@ async def finalize(
         leads = []
     session.lead_id = persist_call(session, leads, svc, when)
     detail = ryan_detail(session)
+    if not text_is_urgent(detail):
+        excerpt = urgent_excerpt(session.transcript())
+        if excerpt:
+            detail = f"{detail}\n{excerpt}".strip() if detail else excerpt
 
     # Text the caller first (they were told "I'll text you in a few seconds"),
     # then tell Ryan whether the text went out.
@@ -1381,6 +1397,11 @@ async def finalize(
     result["lead_id"] = session.lead_id
     result["reason"] = reason
     result["caller_sms"] = caller_sms
+    session.ryan_alerted = result.get("outcome") in {"matched", "urgent"}
+    session.ryan_suppressed = result.get("outcome") == "opted out"
+    session.urgent_alerted = result.get("outcome") == "urgent" or (
+        session.ryan_alerted and text_is_urgent(detail)
+    )
     return result
 
 
@@ -1398,11 +1419,7 @@ def _attach_late_recording(session: CallSession, svc: Any, send: Callable[[str],
         if line not in prior:
             _write_fields(svc, session.lead_id, {"notes": f"{prior}\n\n{line}".strip()})
             _write_activity(svc, session.lead_id, "voicemail", session.recording_url)
-    follow = None
-    if session.told_ryan_no_message and session.recording_url:
-        shown = format_phone(session.digits) if session.digits else "a caller"
-        follow = send(plain_text(f"Voicemail from {shown}\n{session.recording_url}", 450))
-        session.told_ryan_no_message = False
+    follow = _notify_ryan_late(session, send, "")
     return {"outcome": "recording added" if session.recording_url else "already finalized",
             "sms_sid": follow, "lead_id": session.lead_id}
 
@@ -1430,17 +1447,50 @@ def _add_transcription(
 
         extra = f" | rec {session.recording_url}" if session.recording_url.startswith("http") else ""
         queue.park(queue.PARKED_VOICEMAIL, session.digits, session.transcription[:500] + extra, when=when)
-    follow = None
-    if session.told_ryan_no_message and (session.transcription or session.recording_url):
-        shown = format_phone(session.digits) if session.digits else "a caller"
-        bits = [f"Voicemail from {shown}"]
-        if session.transcription:
-            bits.append(session.transcription[:180])
+    follow = _notify_ryan_late(session, send, session.transcription)
+    return {"outcome": "transcription added", "sms_sid": follow, "lead_id": session.lead_id}
+
+
+def _notify_ryan_late(session: CallSession, send: Callable[[str], Optional[str]], text: str) -> Optional[str]:
+    """A recording or transcript that arrives after the hangup.
+
+    Unknown callers get this only when the new words are urgent. A real
+    lead who was already alerted still gets a late recording. STOP and
+    Do Not Contact never do.
+    """
+    from services.missed_call_service import alerts_suppressed
+
+    if session.ryan_suppressed or alerts_suppressed(session.digits, []):
+        return None
+    urgent = (not session.urgent_alerted) and (
+        text_is_urgent(text) or text_is_urgent(session.transcript())
+    )
+    if urgent:
+        shown = format_phone(session.digits) if session.digits else "a hidden number"
+        bits = [f"URGENT voicemail from {shown}"]
+        if text:
+            bits.append(text[:180])
         if session.recording_url:
             bits.append(session.recording_url)
-        follow = send(plain_text("\n".join(bits), 450))
+        elif session.call_recording_url:
+            bits.append(session.call_recording_url)
+        session.urgent_alerted = True
         session.told_ryan_no_message = False
-    return {"outcome": "transcription added", "sms_sid": follow, "lead_id": session.lead_id}
+        return send(plain_text("\n".join(bits), 450))
+    if session.ryan_alerted and session.told_ryan_no_message and (
+        text or session.recording_url or session.call_recording_url
+    ):
+        shown = format_phone(session.digits) if session.digits else "a caller"
+        bits = [f"Voicemail from {shown}"]
+        if text:
+            bits.append(text[:180])
+        if session.recording_url:
+            bits.append(session.recording_url)
+        elif session.call_recording_url:
+            bits.append(session.call_recording_url)
+        session.told_ryan_no_message = False
+        return send(plain_text("\n".join(bits), 450))
+    return None
 
 
 _TERMINAL = {"completed", "busy", "failed", "no-answer", "canceled", "cancelled"}

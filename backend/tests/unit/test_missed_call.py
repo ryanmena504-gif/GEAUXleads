@@ -43,7 +43,7 @@ def env(monkeypatch):
     monkeypatch.setenv("PHONE_TTS", "off")
 
 
-def _run(params, *, research=None, leads=LEADS, budget=None):
+def _run(params, *, research=None, leads=LEADS, budget=None, detail=""):
     sent = []
 
     async def load():
@@ -53,6 +53,7 @@ def _run(params, *, research=None, leads=LEADS, budget=None):
         params, load_leads=load, research=research,
         send=lambda body: sent.append(body) or "SM1",
         now=NOW, budget=budget or mcs.ResearchBudget(),
+        detail=detail,
     ))
     return out, sent
 
@@ -176,90 +177,137 @@ def test_known_lead_texts_ryan_without_research(env):
     assert len(body) <= mcs.SMS_MAX_CHARS
 
 
-def test_unknown_caller_gets_one_research_call_and_one_text(env):
-    calls = []
+def test_unknown_caller_does_not_text_ryan_or_research(env):
+    async def research(kind, query):  # pragma: no cover
+        raise AssertionError("unknown callers are not looked up")
 
-    async def research(kind, query):
-        calls.append((kind, query))
-        return {"answer": "Google listing.\nCALLER: Big Easy Plumbing"}
-
-    out, sent = _run({"From": "+15045551111", "CallerName": "BIG EASY PLMB"}, research=research)
-    assert calls == [("caller_lookup", "+15045551111")]
-    assert len(sent) == 1
-    assert "Not in GEAUXleads" in sent[0]
-    assert "Caller ID name: BIG EASY PLMB" in sent[0]
-    assert "Web: Big Easy Plumbing" in sent[0]
-
-
-def test_failed_research_is_not_retried_and_pauses_research_for_the_day(env):
-    budget = mcs.ResearchBudget()
-    calls = []
-
-    async def research(kind, query):
-        calls.append(query)
-        raise RuntimeError("upstream 500")
-
-    _, sent = _run({"From": "+15045551111"}, research=research, budget=budget)
-    assert len(calls) == 1
-    assert "Web lookup failed (not retried)" in sent[0]
-    _, sent2 = _run({"From": "+15045552222"}, research=research, budget=budget)
-    assert len(calls) == 1  # still one: paused after the failure
-    assert "paused after a failed lookup" in sent2[0]
+    out, sent = _run(
+        {"From": "+15045551111", "CallerName": "BIG EASY PLMB"}, research=research,
+    )
+    assert out["researched"] is False
+    assert out["matched"] == 0
+    assert out["outcome"] == "unknown caller"
+    assert sent == []
+    assert out["sms_sid"] is None
 
 
-def test_daily_cap_and_same_number_reuse(env, monkeypatch):
-    monkeypatch.setenv("MISSED_CALL_RESEARCH_DAILY_CAP", "1")
-    budget = mcs.ResearchBudget()
-    calls = []
-
-    async def research(kind, query):
-        calls.append(query)
-        return {"answer": "CALLER: Acme Realty"}
-
-    _run({"From": "+15045551111"}, research=research, budget=budget)
-    _, again = _run({"From": "+15045551111"}, research=research, budget=budget)
-    assert "Web: Acme Realty" in again[0]
-    _, other = _run({"From": "+15045552222"}, research=research, budget=budget)
-    assert len(calls) == 1
-    assert "daily cap of 1 reached" in other[0]
-
-
-def test_cap_zero_turns_research_off(env, monkeypatch):
-    monkeypatch.setenv("MISSED_CALL_RESEARCH_DAILY_CAP", "0")
-
-    async def research(kind, query):  # pragma: no cover - must not run
-        raise AssertionError("research must not run")
-
-    _, sent = _run({"From": "+15045551111"}, research=research)
-    assert "research off" in sent[0]
-
-
-def test_hidden_caller_still_texts_and_spends_nothing(env):
+def test_hidden_caller_does_not_text_ryan(env):
     async def research(kind, query):  # pragma: no cover
         raise AssertionError("no research for a hidden number")
 
     out, sent = _run({"From": "anonymous"}, research=research)
     assert out["researched"] is False
-    assert "anonymous" in sent[0] and "lookup?" not in sent[0]
+    assert out["outcome"] == "hidden caller"
+    assert sent == []
 
 
-def test_forwarding_that_shows_ryans_own_number_says_so(env):
+def test_forwarding_that_hides_the_caller_does_not_text_ryan(env):
     out, sent = _run({"From": "+15045559999"})
     assert out["outcome"] == "caller id hidden by forwarding"
-    assert "caller is hidden" in sent[0]
+    assert sent == []
 
 
 def test_sms_failure_is_logged_not_raised(env):
     async def load():
-        return []
+        return LEADS
 
     def boom(body):
         return None  # send_sms returns None after logging a failure
 
     out = asyncio.run(mcs.handle_missed_call(
-        {"From": "+15045551111"}, load_leads=load, research=None, send=boom,
+        {"From": "+15045550142"}, load_leads=load, research=None, send=boom,
         now=NOW, budget=mcs.ResearchBudget()))
+    assert out["outcome"] == "matched"
     assert out["sms_sid"] is None
+
+
+JUNK = {
+    "id": "recJUNK",
+    "name": "(504) 555-1111",
+    "phone": "(504) 555-1111",
+    "source": "Other ",
+    "signal_type": "Inbound phone call",
+    "status": "New",
+    "priority_raw": "Cold",
+    "lead_score": 10,
+    "notes": (
+        "Inbound call 2:04 PM CT from (504) 555-1111.\n"
+        "A caller called. Ryan should call them back.\nDuration: 9s"
+    ),
+    "recommendation_reason": (
+        "Parked Dec 4 (missed-call cleanup): 3 short calls, no message, no project. "
+        "Not a lead unless they text a project."
+    ),
+}
+
+
+def test_junk_missed_call_row_does_not_count_as_a_lead(env):
+    hot_stub = dict(
+        JUNK,
+        id="recHOT",
+        priority_raw="Hot",
+        lead_score=90,
+        recommendation_reason="",
+    )
+    out, sent = _run({"From": "+15045551111"}, leads=[JUNK, hot_stub])
+    assert out["matched"] == 0
+    assert out["outcome"] == "junk lead"
+    assert sent == []
+    assert mcs.is_junk_missed_call_lead(hot_stub)
+    # Hot is a fit score, not an urgency flag.
+    assert mcs.lead_is_urgent(hot_stub) is False
+
+
+def test_a_real_lead_still_alerts_when_a_junk_row_shares_the_number(env):
+    real = dict(LEADS[0], phone="(504) 555-1111")
+    out, sent = _run({"From": "+15045551111"}, leads=[JUNK, real])
+    assert out["matched"] == 1 and out["outcome"] == "matched"
+    assert len(sent) == 1 and "Jane Doe" in sent[0]
+
+
+def test_urgent_unknown_caller_alerts_without_research(env):
+    async def research(kind, query):  # pragma: no cover
+        raise AssertionError("urgent calls are not looked up")
+
+    out, sent = _run(
+        {"From": "+15045551111"},
+        research=research,
+        detail="Caller: the bathroom is flooding and I have water damage",
+    )
+    assert out["outcome"] == "urgent" and out["researched"] is False
+    assert len(sent) == 1 and sent[0].startswith("URGENT")
+    assert "flooding" in sent[0]
+
+
+def test_urgent_hidden_caller_alerts(env):
+    out, sent = _run(
+        {"From": "anonymous"},
+        detail="Voicemail: this is an emergency, the pipe burst",
+    )
+    assert out["outcome"] == "urgent"
+    assert len(sent) == 1 and "URGENT" in sent[0] and "emergency" in sent[0]
+
+
+def test_urgent_does_not_alert_a_do_not_contact_number(env):
+    blocked = dict(
+        LEADS[0],
+        status="Do Not Contact",
+        notes="Do not contact. Timeline: ASAP. There is a leak.",
+    )
+    out, sent = _run(
+        {"From": "+15045550142"},
+        leads=[blocked],
+        detail="Caller: this is urgent, water damage",
+    )
+    assert out["outcome"] == "opted out"
+    assert sent == []
+
+
+def test_intake_asap_on_a_stub_still_alerts(env):
+    asap = dict(JUNK, notes=JUNK["notes"] + "\nTimeline: ASAP")
+    out, sent = _run({"From": "+15045551111"}, leads=[asap])
+    assert out["outcome"] == "urgent"
+    assert len(sent) == 1 and "URGENT" in sent[0] and "ASAP" in sent[0]
 
 
 def test_budget_resets_on_a_new_day():
@@ -328,19 +376,19 @@ def test_route_needs_no_password_but_a_valid_twilio_signature(client, monkeypatc
         headers={"X-Twilio-Signature": RequestValidator(TOKEN).compute_signature(status_url, status)},
     )
     assert done.status_code == 200
-    assert len(sent) == 1 and "(504) 555-7777" in sent[0]
-    assert "Hung up before speaking" in sent[0]
+    # Unknown hang-up: the caller still gets the booking text. Ryan does not.
+    assert sent == []
     assert len(caller_texts) == 1
     assert caller_texts[0][0] == "+15045557777"
     assert "Sorry we missed you" in caller_texts[0][1]
 
-    # Twilio re-sending the same hangup does not text twice.
+    # Twilio re-sending the same hangup does not text the caller twice.
     again = client.post(
         "/api/twilio/voice/missed-call/status",
         data=status,
         headers={"X-Twilio-Signature": RequestValidator(TOKEN).compute_signature(status_url, status)},
     )
-    assert again.status_code == 200 and len(sent) == 1 and len(caller_texts) == 1
+    assert again.status_code == 200 and sent == [] and len(caller_texts) == 1
 
 
 def test_other_routes_stay_locked(client):

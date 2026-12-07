@@ -97,12 +97,12 @@ def _finalize(session, leads=None, svc=None):
 
 
 # ------------------------------------------------------------ missed calls park
-def test_hangup_call_makes_no_lead_but_still_texts_caller_and_ryan(created, logged):
+def test_hangup_call_makes_no_lead_but_still_texts_the_caller(created, logged):
     result, ryan, caller = _finalize(_call())
     assert created == []
     assert result["lead_id"] is None
     assert len(caller) == 1 and caller[0][0] == CALLER
-    assert len(ryan) == 1 and "Hung up before speaking" in ryan[0]
+    assert ryan == []
     parked = [row for row in logged if row["label"].startswith(queue.PARKED_CALL)]
     assert len(parked) == 1
     assert "7s" in parked[0]["label"] and "hung up" in parked[0]["label"]
@@ -128,10 +128,11 @@ def test_existing_lead_is_still_updated_by_a_call(created, logged):
         "id": "recOLD", "phone": DIGITS, "notes": "Texted last week",
         "mission_override": "Follow Up", "activity_log_raw": "",
     }])
-    result, _, _ = _finalize(_call(), leads=journal.all(), svc=journal)
+    result, ryan, caller = _finalize(_call(), leads=journal.all(), svc=journal)
     assert result["lead_id"] == "recOLD"
     assert created == []
     assert "Inbound call" in journal.leads["recOLD"]["notes"]
+    assert len(ryan) == 1 and len(caller) == 1
 
 
 def test_voicemail_with_no_lead_is_parked(created, logged):
@@ -240,7 +241,7 @@ def test_short_call_with_a_project_is_warm_and_long_one_is_hot():
 def test_blocklisted_numbers_never_create_or_park_or_text(digits, created, logged):
     assert queue.is_blocked(digits)
     result, ryan, caller = _finalize(_call("+1" + digits, f"CA{digits}"))
-    assert created == [] and caller == []
+    assert created == [] and caller == [] and ryan == []
     assert result["lead_id"] is None
     assert not any(row["label"].startswith("Parked") for row in logged)
     assert sec.persist_text(
@@ -298,6 +299,40 @@ def test_inbound_reply_with_a_project_creates_a_lead_end_to_end(created, logged)
     )
     assert len(created) == 1 and created[0]["Priority"] == "Hot"
     assert len(alerts) == 1
+
+
+def test_inbound_real_text_alerts_once_and_stop_does_not(created, logged):
+    alerts = []
+    texts.handle_inbound(
+        {"From": CALLER, "Body": "Can you look at my floor", "MessageSid": "SM1"},
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+    )
+    assert len(alerts) == 1 and "floor" in alerts[0]
+    texts.handle_inbound(
+        {"From": CALLER, "Body": "ok thanks", "MessageSid": "SM2"},
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+    )
+    assert len(alerts) == 1
+    texts.handle_inbound(
+        {"From": CALLER, "Body": "Actually this is urgent, there is a leak", "MessageSid": "SM3"},
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+    )
+    assert len(alerts) == 2 and alerts[1].startswith("URGENT")
+    texts.handle_inbound(
+        {"From": "+15045550199", "Body": "STOP", "MessageSid": "SM4"},
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+    )
+    assert len(alerts) == 2
+
+
+def test_inbound_from_do_not_contact_does_not_alert_even_when_urgent(created, logged):
+    alerts = []
+    lead = {"id": "recDNC", "phone": DIGITS, "status": "Do Not Contact", "notes": ""}
+    texts.handle_inbound(
+        {"From": CALLER, "Body": "emergency leak in the bathroom", "MessageSid": "SMd"},
+        [lead], Journal([lead]), alert=lambda body: alerts.append(body) or "SMa",
+    )
+    assert alerts == []
 
 
 def test_inbound_reply_without_a_project_makes_no_lead_but_asks_once(created, logged):

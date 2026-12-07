@@ -88,7 +88,7 @@ def test_caller_text_and_alert_carry_call_recording(env):
         send_caller=lambda to, body: caller.append((to, body)) or "SMc",
     ))
     assert caller == [("+15045550142", sec._VM_CALLER_TEXT)]
-    assert sent and "RE1" in sent[0]
+    assert sent == []
     assert out["caller_sms"] == "SMc"
 
 

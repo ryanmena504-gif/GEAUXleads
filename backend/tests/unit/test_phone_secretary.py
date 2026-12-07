@@ -283,23 +283,24 @@ def _finish(session, params, reason="hangup", leads=None, svc=None, research=Non
     return out, sent, caller
 
 
-def test_early_hangup_texts_ryan_and_the_caller(env):
+def test_early_hangup_texts_the_caller_and_not_ryan(env):
     session = _session(number="+15045551111", sid="CA-early")
     out, sent, caller = _finish(session, {"From": "+15045551111", "CallSid": "CA-early"})
-    assert len(sent) == 1
-    assert "Hung up before speaking" in sent[0]
-    assert "(504) 555-1111" in sent[0]
+    assert sent == []
     assert len(caller) == 1
     assert caller[0][0] == "+15045551111"
     assert "Sorry we missed you" in caller[0][1]
     assert out["caller_sms"] == "SMc"
+    assert out["outcome"] == "unknown caller"
 
 
 def test_a_real_conversation_confirms_the_details(env):
     session = _session(sid="CA-spoke")
     sec.absorb(session, "This is Maria and I need a microcement shower in Uptown tomorrow afternoon")
     out, sent, caller = _finish(session, {"From": "+15045550142", "CallSid": "CA-spoke"}, reason="goodbye")
-    assert "Maria" in sent[0] and "microcement shower" in sent[0]
+    # A new caller who names a project is not urgent, so Ryan is not texted.
+    # The caller still gets the confirmation, including the project.
+    assert sent == []
     assert "Sorry we missed you" not in caller[0][1]
     assert "microcement shower" in caller[0][1]
     assert "photos" in caller[0][1]
@@ -314,7 +315,7 @@ def test_confirmation_guardrails(env):
     quinn = _session(number="+15047774678", sid="CA-quinn")
     _, ryan, caller = _finish(quinn, {"From": "+15047774678", "CallSid": "CA-quinn"})
     assert caller == []
-    assert ryan  # Ryan still hears about the call
+    assert ryan == []
 
     sec.reset_state()
     first = _session(number="+15045550142", sid="CA-a")
@@ -324,7 +325,7 @@ def test_confirmation_guardrails(env):
         second, {"From": "+15045550142", "CallSid": "CA-b"},
     )
     assert caller2 == []
-    assert ryan2  # a repeat call still alerts Ryan
+    assert ryan2 == []
 
     sec.reset_state()
     sec.remember_opt_out("5045550142")
@@ -475,13 +476,14 @@ def test_recording_callback_includes_the_link(env):
         "CallSid": "CA-rec", "From": "+15045550142",
         "RecordingUrl": "https://api.twilio.com/2010-04-01/Accounts/AC/Recordings/RE1",
         "RecordingDuration": "12",
+        "TranscriptionText": "There is water damage under the tub",
     })
     _, sent, caller = _finish(
         session,
         {"From": "+15045550142", "CallSid": "CA-rec"},
         reason="voicemail",
     )
-    assert "Recordings/RE1" in sent[0]
+    assert len(sent) == 1 and "URGENT" in sent[0] and "Recordings/RE1" in sent[0]
     assert "Sorry we missed you" not in caller[0][1]
 
 
@@ -510,8 +512,15 @@ def test_late_transcript_follows_up_only_when_ryan_was_told_nobody_spoke(env):
     session.lead_id = "recLATE"
     out = sec._add_transcription(session, svc, NOW, lambda body: sent.append(body) or "SMf")
     assert out["outcome"] == "transcription added"
-    assert sent and "Dana" in sent[0]
+    # A shower voicemail from an unknown number is not urgent, so Ryan is not texted.
+    assert sent == []
     assert "voicemail" in svc.activity
+    assert session.told_ryan_no_message is True
+
+    session.transcription = "The ceiling is leaking, this is an emergency"
+    session.told_ryan_no_message = True
+    out = sec._add_transcription(session, svc, NOW, lambda body: sent.append(body) or "SMf")
+    assert sent and "URGENT" in sent[0] and "leaking" in sent[0]
     assert session.told_ryan_no_message is False
 
 
@@ -554,8 +563,9 @@ def test_a_recording_that_lands_after_the_hangup_text_is_saved(env):
     ))
     assert out["outcome"] == "recording added"
     assert "RE-late" in svc.notes
-    assert sent and "RE-late" in sent[0]
-    assert session.told_ryan_no_message is False
+    # A late recording with no urgent words, from an unknown number, does not text Ryan.
+    assert sent == []
+    assert session.told_ryan_no_message is True
 
 
 async def _empty_leads():

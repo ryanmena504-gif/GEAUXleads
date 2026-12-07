@@ -98,16 +98,15 @@ def test_call_end_texts_caller_then_alerts_ryan_with_text_sent(env):
     assert caller == [(CALLER, sec._TF_CALLER_TEXT)]
     assert "Reply STOP to opt out." in sec._TF_CALLER_TEXT
     assert out["caller_sms"] == "SMc"
-    assert len(ryan) == 1
-    assert "(504) 555-0142" in ryan[0] and "RE9" in ryan[0] and "Text sent" in ryan[0]
-    assert "4s" in ryan[0]
+    # Unknown hang-up: the caller is texted, Ryan is not.
+    assert ryan == []
 
-    # Second call inside 24 h: no second text, Ryan told why.
+    # Second call inside 24 h: still no text to the caller, and still none to Ryan.
     again = sec.remember_call({"CallSid": "CAtf2", "From": CALLER})
     caller2, ryan2 = [], []
     _finalize(again, caller2, ryan2)
     assert caller2 == []
-    assert "No text sent (cooldown)" in ryan2[0]
+    assert ryan2 == []
 
 
 def test_skips_quinn_and_ryan(env):
@@ -159,7 +158,8 @@ def test_partial_reply_gets_exactly_one_followup(env):
     sec._followups.clear()
     _reply(journal, {"From": CALLER, "Body": "ok", "MessageSid": "SM3"}, ryan, caller)
     assert len(caller) == 1
-    assert len(ryan) == 2
+    # The second text is the same conversation, so Ryan is not texted again.
+    assert len(ryan) == 1
 
 
 def test_followup_wording(env):

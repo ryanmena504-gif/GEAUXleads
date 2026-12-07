@@ -5,22 +5,66 @@ An inbound STOP (or START) is handled on /api/twilio/sms/inbound. STOP is
 stored on the Activity Log and Notes, which the send guard reads.
 
 Any other inbound text, including photos, is logged on the caller's lead
-and forwarded to Ryan. The number's SmsUrl has to point at this route or
-Twilio keeps the message and the app never sees it.
+and forwarded to Ryan, once per number inside a short window. A second
+text in that window does not text him again unless the new one is urgent.
+STOP and Do Not Contact never text him. The number's SmsUrl has to point
+at this route or Twilio keeps the message and the app never sees it.
 """
 from __future__ import annotations
 
 import logging
+import threading
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlencode
 
 from services import outbound_contact as contact
 from services.draft_safety import looks_like_ai_prompt
-from services.missed_call_service import caller_digits, match_leads, send_sms
+from services.missed_call_service import (
+    alerts_suppressed,
+    caller_digits,
+    match_leads,
+    plain_text,
+    send_sms,
+    text_is_urgent,
+)
 
 log = logging.getLogger("bloodhound.outbound.sms")
 
 EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+# One alert per number per conversation. A later "ok" or photo in this
+# window does not text Ryan again. An urgent text still does.
+INBOUND_ALERT_WINDOW = timedelta(hours=2)
+_alerted: Dict[str, datetime] = {}
+_alert_lock = threading.Lock()
+
+
+def reset_inbound_alerts() -> None:
+    """Clear the repeat-alert window. Tests use this."""
+    with _alert_lock:
+        _alerted.clear()
+
+
+def claim_inbound_alert(
+    digits: Optional[str],
+    *,
+    urgent: bool,
+    now: Optional[datetime] = None,
+) -> bool:
+    """True when this inbound text should text Ryan."""
+    key = digits or "hidden"
+    when = now or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    with _alert_lock:
+        previous = _alerted.get(key)
+        if previous and previous.tzinfo is None:
+            previous = previous.replace(tzinfo=timezone.utc)
+        recent = bool(previous and when - previous < INBOUND_ALERT_WINDOW)
+        if recent and not urgent:
+            return False
+        _alerted[key] = when
+        return True
 
 
 def prepare_body(body: str) -> str:
@@ -164,11 +208,21 @@ def handle_inbound(
         log.warning("Lock-in YES handling failed: %s", type(exc).__name__)
     _stop_followup_clock(matches, svc)
     notify = alert or send_sms
-    try:
-        sent = notify(inbound_alert(digits, body, media, matches[0] if matches else None))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Inbound SMS alert failed: %s", type(exc).__name__)
-        sent = None
+    sent = None
+    urgent = text_is_urgent(body)
+    if alerts_suppressed(digits, matches):
+        log.info("Inbound SMS not forwarded: opted out")
+    elif claim_inbound_alert(digits, urgent=urgent):
+        try:
+            alert_body = inbound_alert(digits, body, media, matches[0] if matches else None)
+            if urgent:
+                alert_body = plain_text("URGENT " + alert_body, 450)
+            sent = notify(alert_body)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Inbound SMS alert failed: %s", type(exc).__name__)
+            sent = None
+    else:
+        log.info("Inbound SMS alert skipped: same conversation")
     followup = None
     try:
         followup = text_first_followup(digits, body, media, leads, svc, lead_id,

@@ -8,7 +8,8 @@ never left New. Now:
   one row in the Airtable "Outreach Log" (the same table the send log uses,
   Subject starting "Parked call", "Parked text" or "Parked voicemail") plus a
   short in-memory copy for the current process. No Leads row is made.
-* The caller still gets the confirmation text and Ryan still gets his text.
+* The caller still gets the confirmation text. Ryan gets a text only when
+  the number is already a real lead, or the call or text is urgent.
 * The parked caller becomes a Lead only when they text back describing a
   project, or when a human marks the number qualified
   (POST /api/missed-calls/qualify). The new Lead carries the parked history.
