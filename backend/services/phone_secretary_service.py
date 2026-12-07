@@ -1326,12 +1326,28 @@ async def finalize(
     # Text the caller first (they were told "I'll text you in a few seconds"),
     # then tell Ryan whether the text went out.
     block = caller_sms_block_reason(session.digits, leads, when)
+    body = caller_body(session) if not block and session.digits else ""
+    if body:
+        from services import intake_delivery, intake_store
+        from services.outbound_contact import ContactRefused
+
+        if intake_store.configured():
+            matched = match_leads(session.digits, leads)
+            try:
+                body = await asyncio.to_thread(
+                    intake_delivery.missed_call_body, body, session.digits, session.lead_id,
+                    session.name, matched[0] if matched else {}, when,
+                )
+            except ContactRefused as exc:
+                block = exc.code
+            except Exception as exc:
+                log.warning("Missed-call intake link unavailable: %s", type(exc).__name__)
+                block = "intake link unavailable"
     caller_sms: str
     if block or not session.digits:
         caller_sms = block or "hidden number"
         text_line = f"No text sent ({caller_sms})"
     else:
-        body = caller_body(session)
         lead_ref = session.lead_id or ""
         caller_sender = send_caller or (
             lambda to, text: send_caller_sms(to, text, lead_id=lead_ref, label="Missed-call auto-text")

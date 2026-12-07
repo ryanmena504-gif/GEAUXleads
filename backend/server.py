@@ -27,6 +27,7 @@ from services.user_settings_service import (
     DEFAULTS as USER_SETTINGS_DEFAULTS,
 )
 from services.airtable_settings_service import AirtableSettingsError
+from services import intake_delivery, intake_routes, intake_store
 from services.field_norm import (
     is_valid_email,
     is_valid_phone,
@@ -87,6 +88,15 @@ async def _followup_clock_loop():
         await asyncio.sleep(delay)
 
 
+async def _intake_delivery_loop():
+    while True:
+        try:
+            await asyncio.to_thread(intake_delivery.process_delivery)
+        except Exception as exc:
+            logger.warning("Intake delivery unavailable: %s", type(exc).__name__)
+        await asyncio.sleep(15)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Worker pool for _bg(): the default is min(32, cpu+4), which on a small
@@ -126,7 +136,10 @@ async def lifespan(_app: FastAPI):
     # Research does not start from this process. A restart used to arm a
     # 24-hour timer and could spend the day's cap ten minutes after every
     # deploy. The morning cron calls POST /api/enrichment/run instead.
+    intake_task = asyncio.create_task(_intake_delivery_loop()) if intake_store.configured() else None
     yield
+    if intake_task:
+        intake_task.cancel()
     # Shutdown: best-effort webhook cleanup.
     try:
         await shutdown_webhook_manager()
@@ -148,6 +161,7 @@ api_router = APIRouter(prefix="/api")
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("bloodhound")
+logging.getLogger("uvicorn.access").addFilter(intake_routes.RedactIntakeToken())
 
 
 async def _bg(fn, /, *args, **kwargs):
@@ -3838,12 +3852,13 @@ async def twilio_ai_call_status(request: Request, background: BackgroundTasks):
 # Registered last: include_router copies api_router's routes at call time,
 # so any @api_router route defined below an earlier call was never served
 # (outreach queue, fresh-intel, portfolio-check, outreach-write all 404'd).
+api_router.include_router(intake_routes.router)
 app.include_router(api_router)
 
 
 @app.middleware("http")
 async def require_app_password(request: Request, call_next):
-    """Lock every route except the health checks.
+    """Lock app routes; health and individually authenticated callbacks are exempt.
 
     Missing APP_PASSWORD fails closed (503) so a deploy without the
     setting cannot leave the lead list public. The phone screen reads
@@ -3853,6 +3868,8 @@ async def require_app_password(request: Request, call_next):
         return await call_next(request)
     path = request.url.path
     if not path.startswith("/api/") or path.rstrip("/") in ("/api/health", "/api/health/deep"):
+        return await call_next(request)
+    if intake_routes.password_exempt(path):
         return await call_next(request)
     from services.access_control import (
         is_lockin_booked_path, is_twilio_signed_path, lockin_webhook_ok,

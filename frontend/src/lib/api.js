@@ -26,6 +26,9 @@ client.interceptors.response.use(
 
 export const api = {
   post: (path, data = {}) => client.post(path, data).then((r) => r.data),
+  sendIntakeLink: (id) => client.post("/intake/lead/" + encodeURIComponent(id) + "/send").then((r) => r.data),
+  intakeAvailability: () => client.get("/intake/admin/availability").then((r) => r.data),
+  saveIntakeAvailability: (schedule) => client.put("/intake/admin/availability", schedule).then((r) => r.data),
   listOpportunities: (params = {}) =>
     client.get("/opportunities", { params }).then((r) => r.data),
   getOpportunity: (id, { fresh = false } = {}) =>

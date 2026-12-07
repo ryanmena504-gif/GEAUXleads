@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import TopHeader from "@/components/TopHeader";
 import PlaybookEditor from "@/components/PlaybookEditor";
 import { api } from "@/lib/api";
@@ -468,6 +469,7 @@ const Settings = () => {
     <>
       <TopHeader pageTitle="Settings" subtitle="Configure your account preferences" />
       <div className="px-4 lg:px-8 py-6 space-y-6 max-w-5xl">
+        <Link className="underline" to="/settings/intake-availability">Manage walkthrough availability</Link>
         <section>
           <div className="mono text-[10px] uppercase tracking-widest text-neutral-500 mb-3">
             Data sources

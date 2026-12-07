@@ -18,3 +18,5 @@ twilio==9.11.1
 perplexityai==0.43.6
 openai>=1.0.0
 wsproto==1.2.0
+Pillow==12.2.0
+python-multipart==0.0.30

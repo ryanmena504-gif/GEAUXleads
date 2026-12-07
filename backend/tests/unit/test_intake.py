@@ -1,0 +1,192 @@
+from datetime import datetime, timezone
+from io import BytesIO
+import logging
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from PIL import Image
+import pytest
+
+from services import intake_delivery as delivery, intake_routes as routes, intake_schedule as schedule, intake_store as store
+from services import outbound_contact as contact
+
+TOKEN = "A" * 32
+PHONE = "+15045550124"
+
+
+def at(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+class IntakeLeads:
+    def __init__(self):
+        self.data = {}
+
+    def find_one(self, values, **_kw):
+        return next((row for row in self.data.values() if all(row.get(k) == v for k, v in values.items())), None)
+
+    def find_one_and_update(self, values, operations, **_kw):
+        if "phone_key" in values:
+            for row in self.data.values():
+                if row.get("phone_key") == values["phone_key"] and row["source"] == "missed_call" and "airtable_id" not in row:
+                    row.update(operations["$set"])
+                    return row
+            return None
+        return self.data.setdefault(values["_id"], {**values, **operations["$setOnInsert"]})
+
+
+def test_tokens_are_unique_stable_and_bind_a_parked_caller(monkeypatch):
+    db = SimpleNamespace(intake_leads=IntakeLeads())
+    monkeypatch.setattr(store, "ready", lambda: db)
+    original = store.issue_lead(identity="missed:" + PHONE, name="Sam", phone=PHONE, source="missed_call")
+    duplicate = store.issue_lead(identity="missed:" + PHONE, phone=PHONE, source="missed_call")
+    other = store.issue_lead(identity="web_form:123", phone="+15045550125", source="web_form")
+    linked = store.issue_lead(identity="airtable:rec123", airtable_id="rec123", phone=PHONE, source="lead")
+    assert store.TOKEN_RE.fullmatch(original["token"])
+    assert original["token"] == duplicate["token"] == linked["token"]
+    assert original["token"] != other["token"]
+    assert store.token_lead(linked["token"])["name"] == "Sam"
+    assert store.token_lead("bad token") is None
+
+
+def test_default_slots_use_chicago_time_across_dst_and_sunday_is_closed():
+    slots = schedule.available_slots(schedule.DEFAULT, at("2026-03-07T12:00Z"), [])
+    assert at("2026-03-07T15:00Z") in slots  # Saturday 9 AM CST
+    assert not any(slot.astimezone(schedule.CHICAGO).date().day == 8 for slot in slots)
+    assert at("2026-03-09T14:00Z") in slots  # Monday 9 AM CDT
+    assert at("2026-03-09T15:00Z") not in slots
+
+
+def test_buffer_boundaries_daily_cap_and_manual_block():
+    now = at("2026-12-07T12:00Z")
+    slots = schedule.available_slots(schedule.DEFAULT, now, [at("2026-12-07T16:00Z")])
+    assert at("2026-12-07T15:00Z") not in slots  # overlaps 10 AM visit
+    assert at("2026-12-07T17:00Z") not in slots
+    assert at("2026-12-07T19:00Z") in slots
+    slots = schedule.available_slots(schedule.DEFAULT, now, [at(h) for h in (
+        "2026-12-07T15:00Z", "2026-12-07T17:00Z", "2026-12-07T19:00Z",
+    )])
+    assert at("2026-12-07T21:00Z") not in slots  # enough room, but already three appointments
+    assert at("2026-12-08T15:00Z") in slots
+    slots = schedule.available_slots(
+        schedule.Schedule(windows=schedule.DEFAULT.windows, blocked_dates=["2026-12-07"]), now, [],
+        [(at("2026-12-08T16:30Z"), at("2026-12-08T17:00Z"))],
+    )
+    assert at("2026-12-07T15:00Z") not in slots
+    assert at("2026-12-08T15:00Z") not in slots  # 9 AM visit ends at 10:30, no buffer
+    slots = schedule.available_slots(schedule.DEFAULT, now, [at("2026-12-07T15:00Z")])
+    assert at("2026-12-07T17:00Z") in slots  # exactly 30 minutes after the visit
+
+
+def test_store_counts_earlier_visits_toward_todays_cap():
+    def find(query, *args, **kwargs):
+        return [{"slot": at(h)} for h in (
+            "2026-12-07T15:00Z", "2026-12-07T17:00Z", "2026-12-07T19:00Z",
+        ) if at(h) >= query["slot"]["$gte"]]
+
+    db = SimpleNamespace(intake_jobs=SimpleNamespace(find=find),
+                         intake_settings=SimpleNamespace(find_one=lambda *args, **kwargs: None))
+    result = store.open_slots(db, at("2026-12-07T20:45Z"), ([], []))
+    assert at("2026-12-07T21:00Z") not in result
+
+
+@pytest.mark.parametrize("blocked_by", ["dnc", "stop", "suppression"])
+def test_send_intake_link_skips_dnc_stop_and_suppression(monkeypatch, blocked_by):
+    record = {"id": "rec123", "phone": PHONE, "status_raw": "Do Not Contact" if blocked_by == "dnc" else "New"}
+    monkeypatch.setattr(delivery, "_caller_block", lambda *args: "opted out" if blocked_by == "stop" else None)
+    monkeypatch.setattr(delivery, "opted_out", lambda _d: False)
+    monkeypatch.setattr(delivery, "suppressed", lambda _p, _e: blocked_by == "suppression")
+    monkeypatch.setattr(contact, "current_time", lambda: at("2026-12-07T18:00Z"))
+    monkeypatch.setattr(delivery, "send_text", lambda *_a, **_k: pytest.fail("sent a blocked text"))
+    with pytest.raises(contact.ContactRefused) as error:
+        delivery.send_link(record)
+    assert error.value.code == "opted_out"
+
+
+def test_customer_receives_calendar_and_reschedule_links(monkeypatch):
+    texts = []
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://site.example")
+    monkeypatch.setenv("PUBLIC_BACKEND_URL", "https://api.example")
+    monkeypatch.setattr(delivery, "_caller_block", lambda *args: None)
+    monkeypatch.setattr(delivery, "opted_out", lambda _d: False)
+    monkeypatch.setattr(delivery, "suppressed", lambda _p, _e: False)
+    monkeypatch.setattr(delivery, "send_text", lambda to, body, *_a, **_k: texts.append((to, body)) or "SM1")
+    lead = {"token": TOKEN, "phone": PHONE, "source": "missed_call"}
+    job = {"slot": at("2026-12-07T20:00Z"), "answers": {"phone": PHONE}}
+    assert delivery.deliver("confirmation", lead, job, at("2026-12-07T18:00Z")) == "done"
+    to, message = texts[0]
+    assert to == PHONE
+    assert "$" not in message
+    assert f"https://api.example/api/intake/public/{TOKEN}/calendar.ics" in message
+    assert f"https://site.example/start/{TOKEN}/reschedule" in message
+
+
+def test_missed_call_appends_link_and_keeps_stop_line(monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://site.example")
+    monkeypatch.setattr(delivery, "opted_out", lambda _d: False)
+    monkeypatch.setattr(delivery, "suppressed", lambda _p, _e: False)
+    monkeypatch.setattr(store, "issue_lead", lambda **_kwargs: {"token": TOKEN})
+    body = delivery.missed_call_body("Sorry I missed you. Reply STOP to opt out.", PHONE[-10:], None, "", {},
+                                    at("2026-12-07T18:00Z"))
+    assert body.startswith("Sorry I missed you.")
+    assert f"https://site.example/start/{TOKEN}" in body
+    assert body.endswith(contact.STOP_LINE)
+
+
+def test_photo_resize_and_metadata_removal():
+    original = BytesIO()
+    exif = Image.Exif()
+    exif[270] = "private description"
+    Image.new("RGB", (2400, 1200)).save(original, format="JPEG", exif=exif)
+    original.seek(0)
+    result = routes._image(SimpleNamespace(file=original))
+    with Image.open(BytesIO(result)) as image:
+        assert image.size == (1600, 800)
+        assert not image.getexif()
+
+
+def test_ops_and_source_keys_do_not_unlock_admin(monkeypatch):
+    from server import app
+
+    monkeypatch.setenv("APP_PASSWORD", "staff")
+    monkeypatch.setenv("INTAKE_API_KEY", "ops")
+    monkeypatch.setenv("INTAKE_SOURCE_SECRET", "source")
+    monkeypatch.setattr(store, "token_lead", lambda _token: None)
+    client = TestClient(app)
+    path = "/api/intake/recent"
+    since = {"since": datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat()}
+    assert client.get(path, params=since, headers={"X-App-Password": "staff"}).status_code == 401
+    assert client.get("/api/intake/admin/availability", headers={"X-API-Key": "ops"}).status_code == 401
+    assert client.get(f"/api/intake/public/{TOKEN}").status_code == 404
+    assert client.post(f"/api/intake/public/{TOKEN}", data={"answers": "{}"}).status_code == 404
+    source = {"source": "web_form", "source_id": "lead-1", "phone": PHONE}
+    assert client.post("/api/intake/sources", json=source, headers={"X-API-Key": "ops"}).status_code == 401
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://site.example")
+    monkeypatch.setattr(store, "issue_lead", lambda **kw: kw)
+    queued = []
+    monkeypatch.setattr(delivery, "queue_invite", queued.append)
+    assert client.post("/api/intake/sources", json=source, headers={"X-Intake-Source-Secret": "source"}).status_code == 202
+    assert queued[0]["source"] == "web_form" and queued[0]["phone"] == PHONE
+
+
+def test_airtable_mapping_ignores_unknown_readonly_and_unavailable_choices():
+    fields = [
+        SimpleNamespace(id="a", name="Status", type="singleSelect",
+                        options=SimpleNamespace(choices=[SimpleNamespace(name="Walkthrough booked")])),
+        SimpleNamespace(id="b", name="Notes", type="multilineText"),
+        SimpleNamespace(id="c", name="Calculated", type="formula"),
+    ]
+    table = SimpleNamespace(schema=lambda: SimpleNamespace(fields=fields))
+    assert delivery._fields(table, {"Status": "Intake received", "Notes": "Intake", "Calculated": "no", "New": "no"}) == {
+        "b": "Intake",
+    }
+    assert delivery._fields(table, {"Status": "Walkthrough booked"}) == {"a": "Walkthrough booked"}
+
+
+def test_access_log_redacts_the_intake_capability():
+    message = '%s - "%s %s HTTP/%s" %d'
+    path = f"/api/intake/public/{TOKEN}/calendar.ics"
+    entry = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, message, ("client", "GET", path, "1.1", 200), None)
+    assert routes.RedactIntakeToken().filter(entry)
+    assert TOKEN not in entry.getMessage()
+    assert "/api/intake/public/[redacted]/calendar.ics" in entry.getMessage()
