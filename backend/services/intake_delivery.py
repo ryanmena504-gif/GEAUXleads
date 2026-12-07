@@ -233,6 +233,14 @@ def sync_airtable(lead, job):
             db.intake_leads.update_one({"_id": lead["_id"]}, {"$set": {"airtable_id": airtable_id}})
     job_id = job.get("airtable_job_id")
     local_date = job["slot"].astimezone(intake_schedule.CHICAGO).date().isoformat() if job["slot"] else None
+    status_field = "fldmor27k5gYCLDBn"
+    job_status = None
+    if not job_id:
+        job_status = "scheduled" if local_date else "intake received"
+    elif local_date:
+        existing = jobs.get(job_id, use_field_ids=True).get("fields") or {}
+        if existing.get(status_field) in {None, "intake received"}:
+            job_status = "scheduled"
     type_choices = {
         "Bathroom/tub-to-shower": "tub-to-shower", "Microcement": "microcement shower",
         "Venetian plaster": "Venetian plaster",
@@ -242,9 +250,9 @@ def sync_airtable(lead, job):
         "fldmkjJOQyvKflJrf": [airtable_id] if airtable_id else None,
         "fldJjx6jHrHKrscMK": "phone/text" if lead["source"] == "missed_call" else "other",
         "fldgceCZ0lWzykUSw": type_choices.get(answers["project_type"], "other"),
-        "fldmor27k5gYCLDBn": "scheduled" if job["slot"] else "intake received",
+        status_field: job_status,
         "fldrH81kC8y809LT8": local_date,
-        "fldxUBSqcEKmJHUQV": answers.get("sqft"),
+        "fldxUBSqcEKmJHUQV": None if job_id else answers.get("sqft"),
         "Notes": _note(lead, job),
         "Photos": None if job_id else attachments,
         "Project Photos": None if job_id else attachments,
