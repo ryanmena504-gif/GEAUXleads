@@ -3,7 +3,10 @@ import logging
 import re
 
 from services import airtable_client, intake_delivery
+from services.airtable_lists import invalidate_reader
+from services.airtable_service import AirtableOpportunityService
 from services.followup_clock_service import STAGE_QUOTE, stage_of
+from services.opportunity_service import get_opportunity_service
 from services.outbound_contact import env, opt_out_message
 from services.quote_pricing import CENT
 from services.intake_schedule import CHICAGO
@@ -135,4 +138,9 @@ def sync(record, *, save_job):
     if estimated and estimated.type in {"currency", "number"}:
         updates[estimated.id] = _amount(estimate["total"])
     leads.update(lead_id, updates, typecast=False)
+    service = get_opportunity_service()
+    if (isinstance(service, AirtableOpportunityService)
+            and (service._base_id, service._table_id) == (intake_delivery.BASE, intake_delivery.LEADS)):
+        invalidate_reader(service, service._table)
+        service._refresh_one(lead_id)
     return job_id
