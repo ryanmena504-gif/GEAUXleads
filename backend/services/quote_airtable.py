@@ -3,6 +3,7 @@ import logging
 import re
 
 from services import airtable_client, intake_delivery
+from services.followup_clock_service import STAGE_QUOTE, stage_of
 from services.outbound_contact import env, opt_out_message
 from services.quote_pricing import CENT
 from services.intake_schedule import CHICAGO
@@ -121,6 +122,10 @@ def sync(record, *, save_job):
         link.id: list(dict.fromkeys([*linked, job_id])),
         won.id: True, activity.id: "\n".join(filter(None, [raw.get("Activity Log"), activity_line])),
     }
+    next_touch = lead_schema.get("Next Touch")
+    if (next_touch and next_touch.type in {"date", "dateTime"}
+            and stage_of({"clock_stage": raw.get("Clock Stage")}) == STAGE_QUOTE):
+        updates[next_touch.id] = None
     status = lead_schema.get("Status")
     if (status and status.type == "singleSelect" and "Won" in {choice.name for choice in status.options.choices}
             and not opt_out_message({"status": raw.get("Status"), "sms_permission": raw.get("SMS Permission"),

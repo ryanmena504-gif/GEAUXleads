@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from services import quote_airtable, quote_pricing as pricing, quote_workflow as quotes
+from services import followup_clock_service as clock
 from services import intake_delivery, send_log
 
 NOW = datetime(2026, 12, 7, 18, tzinfo=timezone.utc)
@@ -232,7 +233,8 @@ def test_confirmation_updates_airtable_and_texts_once(workflow, monkeypatch):
     assert "status_callback" not in workflow.sms[1]
 
 
-def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monkeypatch):
+@pytest.mark.parametrize("stage", ["quote-sent", clock.STAGE_YES])
+def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monkeypatch, stage):
     quote_id, version = _sent()
     quotes.sign(TOKEN, quotes.Signature(name="Sam", agree=True, version_hash=version), "", "")
     record = quotes.by_id(quote_id)
@@ -255,6 +257,7 @@ def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monke
         field("Jobs", "multipleRecordLinks", linked_table_id=intake_delivery.JOBS),
         field("Job won", "checkbox"), field("Activity Log", "multilineText"),
         field("Estimated job value", "currency"), field("Closed revenue", "formula"), select("Status", "Status", "Won"),
+        field("Next Touch", "date", "fldNextTouch"),
     ]
     writes = []
     def table(name, schema, example):
@@ -264,11 +267,17 @@ def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monke
                                create=lambda *_a, **_k: pytest.fail("should use linked job"))
 
     job = table("jobs", fields, {j["lead"]: [LEAD_ID], j["status"]: "scheduled"})
-    lead = table("leads", lead_fields, {"Jobs": [JOB_ID], "Activity Log": "older"})
+    next_touch = "2026-12-09"
+    lead = table("leads", lead_fields, {"Jobs": [JOB_ID], "Activity Log": "older", "Clock Stage": stage,
+                                      "Next Touch": next_touch})
     api = SimpleNamespace(base=lambda *_: SimpleNamespace(table=lambda tid: job if tid == intake_delivery.JOBS else lead))
     monkeypatch.setenv("AIRTABLE_ENABLED", "true")
     monkeypatch.setenv("AIRTABLE_API_KEY", "fake")
     monkeypatch.setattr(quote_airtable.airtable_client, "make_api", lambda _: api)
+    due = NOW + timedelta(days=2)
+    clock_lead = {"id": LEAD_ID, "clock_stage": stage, "clock_anchor": NOW, "next_touch": next_touch}
+    before = clock.tick([clock_lead], now=due, dry_run=True)
+    assert before[0]["kind"] == "followup"
     saved = []
     quote_airtable.sync(record, save_job=saved.append)
     assert saved == [JOB_ID]
@@ -278,3 +287,10 @@ def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monke
     assert writes[1][2]["Job won"] and writes[1][2]["Jobs"] == [JOB_ID]
     assert "deposit_confirmed" in writes[1][2]["Activity Log"] and "Closed revenue" not in writes[1][2]
     assert all(write[3] == {"typecast": False} for write in writes)
+    if stage == "quote-sent":
+        assert "No deposit has come in" in before[0]["text"]
+        assert writes[1][2]["fldNextTouch"] is None
+        clock_lead["next_touch"] = writes[1][2]["fldNextTouch"]
+        assert clock.tick([clock_lead], now=due, dry_run=True) == []
+    else:
+        assert "fldNextTouch" not in writes[1][2]
