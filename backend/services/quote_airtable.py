@@ -3,6 +3,10 @@ import logging
 import re
 
 from services import airtable_client, intake_delivery
+from services.airtable_lists import invalidate_reader
+from services.airtable_service import AirtableOpportunityService
+from services.followup_clock_service import STAGE_QUOTE, stage_of
+from services.opportunity_service import get_opportunity_service
 from services.outbound_contact import env, opt_out_message
 from services.quote_pricing import CENT
 from services.intake_schedule import CHICAGO
@@ -121,6 +125,10 @@ def sync(record, *, save_job):
         link.id: list(dict.fromkeys([*linked, job_id])),
         won.id: True, activity.id: "\n".join(filter(None, [raw.get("Activity Log"), activity_line])),
     }
+    next_touch = lead_schema.get("Next Touch")
+    if (next_touch and next_touch.type in {"date", "dateTime"}
+            and stage_of({"clock_stage": raw.get("Clock Stage")}) == STAGE_QUOTE):
+        updates[next_touch.id] = None
     status = lead_schema.get("Status")
     if (status and status.type == "singleSelect" and "Won" in {choice.name for choice in status.options.choices}
             and not opt_out_message({"status": raw.get("Status"), "sms_permission": raw.get("SMS Permission"),
@@ -130,4 +138,9 @@ def sync(record, *, save_job):
     if estimated and estimated.type in {"currency", "number"}:
         updates[estimated.id] = _amount(estimate["total"])
     leads.update(lead_id, updates, typecast=False)
+    service = get_opportunity_service()
+    if (isinstance(service, AirtableOpportunityService)
+            and (service._base_id, service._table_id) == (intake_delivery.BASE, intake_delivery.LEADS)):
+        invalidate_reader(service, service._table)
+        service._refresh_one(lead_id)
     return job_id
