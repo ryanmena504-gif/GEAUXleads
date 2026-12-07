@@ -636,6 +636,8 @@ def _derive_status_base(opp: Dict[str, Any]) -> str:
     outcome = opp.get("outcome")
     if isinstance(outcome, str) and outcome.strip().lower() not in _NON_DECISION_OUTCOMES and outcome.strip():
         return "Lost"
+    if raw_status in ("Walkthrough booked", "Intake received"):
+        return raw_status
 
     outreach = opp.get("outreach_status")
     if isinstance(outreach, str) and outreach.strip():

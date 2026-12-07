@@ -1,5 +1,5 @@
 import "@/App.css";
-import { lazy } from "react";
+import { lazy, Suspense } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "@/components/ui/sonner";
 import LockScreen from "@/components/LockScreen";
@@ -24,14 +24,18 @@ const LandlordLetterPrint = lazy(() => import("@/pages/LandlordLetterPrint"));
 const PassReasons = lazy(() => import("@/pages/PassReasons"));
 const WarmupScoreboard = lazy(() => import("@/pages/WarmupScoreboard"));
 const DoorHangerRoute = lazy(() => import("@/pages/DoorHangerRoute"));
+const Intake = lazy(() => import("@/pages/Intake"));
+const IntakeAvailability = lazy(() => import("@/pages/IntakeAvailability"));
 
 function App() {
   return (
-    <LockScreen>
     <div className="App">
       <BrowserRouter>
         <Routes>
-          <Route element={<AppLayout />}>
+          <Route path="/start/:token" element={<Suspense fallback={null}><Intake /></Suspense>} />
+          <Route path="/start/:token/reschedule" element={<Suspense fallback={null}><Intake mode="reschedule" /></Suspense>} />
+          <Route path="/start/:token/photos" element={<Suspense fallback={null}><Intake mode="photos" /></Suspense>} />
+          <Route element={<LockScreen><AppLayout /></LockScreen>}>
             <Route path="/" element={<CommandCenter />} />
             <Route path="/opportunities" element={<Opportunities />} />
             <Route path="/opportunities/:id" element={<OpportunityDetail />} />
@@ -41,6 +45,7 @@ function App() {
             <Route path="/intelligence" element={<Intelligence />} />
             <Route path="/review-queue" element={<ReviewQueue />} />
             <Route path="/settings" element={<Settings />} />
+            <Route path="/settings/intake-availability" element={<IntakeAvailability />} />
             <Route path="/lookup" element={<Lookup />} />
             <Route path="/debug" element={<DebugPanel />} />
             <Route path="/discovery/property-managers" element={<DiscoveryPropertyManagers />} />
@@ -55,7 +60,6 @@ function App() {
       </BrowserRouter>
       <Toaster richColors position="top-right" theme="light" />
     </div>
-    </LockScreen>
   );
 }
 

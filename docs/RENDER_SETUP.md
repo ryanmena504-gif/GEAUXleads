@@ -2,6 +2,67 @@
 
 The site refuses every lead, draft, research call, and send until `APP_PASSWORD` is set. That is on purpose. `/api/health` still answers, so a lock is not a crash.
 
+## Public intake and walkthroughs
+
+On **API service `srv-db2a3qnlot8c73eeufp0`**, set:
+
+| Env var | Value or purpose |
+| --- | --- |
+| `PUBLIC_APP_URL` | Customer-facing frontend origin, e.g. `https://geauxleads-1.onrender.com`. The static site must rewrite `/start/*` to `/index.html` just like the other React routes. |
+| `PUBLIC_BACKEND_URL` | Existing API origin, e.g. `https://geauxleads.onrender.com`; used for photo and calendar links. |
+| `MONGO_URL`, `DB_NAME` | Existing MongoDB credentials and database. Use a replica set (including Atlas) or sharded cluster supporting multi-document transactions, and grant database read/write and index creation. Intake uses dedicated collections and a GridFS bucket in this database. |
+| `INTAKE_API_KEY` | New random secret for the ops bot. Send as `X-API-Key` on `GET /api/intake/recent?since=2026-12-01T00%3A00%3A00Z`. Use a timezone-bearing ISO timestamp; results include submissions updated since that time, including reschedules. |
+| `INTAKE_SOURCE_SECRET` | Separate random secret for the website and inbound email integrations. It only authorizes intake registration. |
+| `AIRTABLE_API_KEY` | Existing Airtable token with record read/write and `schema.bases:read` on `appuyAHSSzJrPWlec`. No schema write scope is needed. If unset, Airtable sync is skipped and sends fail closed because suppression cannot be checked. |
+| `OWNER_ALERT_PHONE` | Optional Ryan notification destination. Falls back to `OWNER_PHONE`, `LEAD_NOTIFICATION_PHONE`, then `MISSED_CALL_NOTIFY_NUMBER`, not the shop number. |
+| `GMAIL_APP_PASSWORD` | Existing Gmail credential, required only to deliver invitations to email-only contacts or through the cold email reply channel. |
+| `RYAN_CALENDAR_ICS_URL` | Optional existing calendar feed. Non-recurring busy events are excluded; use blocked dates in Settings for recurring holds that aren't expanded in the feed. |
+
+Keep the existing Twilio account credentials and shop sender (`TWILIO_FROM_NUMBER`
+or `MISSED_CALL_FROM_NUMBER`, +1 504-230-0550). The API checks the existing
+DNC/STOP rules and the base's **Suppression List** before sending. It recognizes
+existing phone/email fields (e.g. Phone, Contact phone, Email, Contact email) or
+shared identifier fields (e.g. Destination or Suppression key) and fails closed
+if it cannot resolve the applicable channel. The manual action refuses outside
+texting hours. Automatic intake notifications wait for the next allowed window.
+
+### Connect the website form and the cold email reply feed
+
+These sources live outside this repo. In the existing website form processor and
+the existing inbound **positive reply** automation, register each lead server to
+server with `POST /api/intake/sources`, header
+`X-Intake-Source-Secret: <INTAKE_SOURCE_SECRET>`, and this JSON shape:
+
+```json
+{
+  "source": "web_form",
+  "source_id": "unique-stable-id-from-your-source",
+  "airtable_id": "recXXXXXXXXXXXXXX",
+  "name": "Customer name",
+  "phone": "+15045550123",
+  "email": "customer@example.com"
+}
+```
+
+Use `cold_email_reply` for replies. Send the Airtable record ID if the lead already
+exists, otherwise omit it. At least one contact channel is required. Keep the
+secret on the server; never place it in website JavaScript. Retries with the same
+source/ID (or Airtable record) reuse the same invitation; the response accepts
+registration, not delivery. The app sends the link through Twilio or Gmail as
+appropriate. No Make scenarios are changed by deploying this repo.
+
+Use **Settings → Manage walkthrough availability** to edit Chicago-time weekly
+windows and block whole dates. Existing lock-in bookings, confirmed intake
+slots, and calendar busy blocks are excluded. MongoDB holds the authoritative
+intake answer, photo and Job records. Airtable sync uses only existing writable
+fields and existing select choices. If the two new lead statuses are not already
+valid Airtable choices, they remain exact in MongoDB and are included in Leads
+Notes without changing the Airtable schema. Where the table already has a
+Photos or Project Photos attachment field, new attachments also populate it
+without replacing existing ones. Treat intake and photo URLs as
+private links. For delivery troubleshooting, inspect `intake_delivery` task
+states; provider failures are logged by type, not retried automatically.
+
 Do these in order. You can do steps 1–3 before you merge, which avoids a locked morning.
 
 ## 1. Put a password on the API

@@ -22,6 +22,7 @@ import OutreachWriterButton from "@/components/OutreachWriterButton";
 import AgentRunButton from "@/components/AgentRunButton";
 import { ContactSourceChip, DncCheckFlag } from "@/components/DncCheckFlag";
 import LeadContactActions from "@/components/LeadContactActions";
+import SendIntakeLink from "@/components/SendIntakeLink";
 import PassSheet from "@/components/PassSheet";
 import { api } from "@/lib/api";
 import { fmtMoney, fmtMoneyFull, fmtDate, fmtDateTime, fmtMoneyOrStatus, moneyDisplay, sourceLabel } from "@/lib/formatters";
@@ -705,6 +706,7 @@ const OpportunityDetail = () => {
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <LeadContactActions opportunity={opp} />
+                <SendIntakeLink opportunity={opp} />
                 <DncCheckFlag opp={opp} />
               </div>
               <div className="mt-4">
