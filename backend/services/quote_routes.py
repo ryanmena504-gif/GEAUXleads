@@ -77,7 +77,9 @@ def _summary(record):
     return {
         "id": str(record["_id"]), "number": record["number"], "lead_id": record["lead_id"],
         "status": status, "customer": version["customer"]["name"], "total": version["estimate"]["total"],
-        "valid_through": version["valid_through"], "updated_at": record["updated_at"],
+        "deposit": version["estimate"]["deposit"],
+        "valid_through": version["valid_through"], "sent_at": record.get("sent_at"),
+        "viewed_at": record.get("viewed_at"), "updated_at": record["updated_at"],
     }
 
 

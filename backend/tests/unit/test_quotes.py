@@ -311,3 +311,21 @@ def test_airtable_updates_existing_job_and_lead_without_typecast(workflow, monke
         assert clock.tick(service.all(), now=due, dry_run=True) == []
     else:
         assert "fldNextTouch" not in writes[1][2]
+
+
+def test_quote_summary_exposes_sent_at_viewed_at_and_deposit(workflow):
+    from services import quote_routes
+
+    quote_id, _version = _sent()
+    sent_summary = quote_routes._summary(quotes.by_id(quote_id))
+    assert sent_summary["status"] == "sent"
+    assert sent_summary["sent_at"] == NOW
+    assert sent_summary["viewed_at"] is None
+    assert sent_summary["deposit"] == 875
+
+    quotes.viewed(TOKEN)
+    viewed_summary = quote_routes._summary(quotes.by_id(quote_id))
+    assert viewed_summary["status"] == "viewed"
+    assert viewed_summary["sent_at"] == NOW
+    assert viewed_summary["viewed_at"] == NOW
+    assert viewed_summary["deposit"] == 875
