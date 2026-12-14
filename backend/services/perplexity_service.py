@@ -186,6 +186,9 @@ _TRADE_PREFIX = (
     "property are verifiable and the ask is coherent. Flag instead of "
     "passing on overpayment, forwarding money to a third party, printed or "
     "emailed checks, or requests for payee forms or bank details. "
+    "Never return Ryan Mena's or The Shirtless Handyman's own phone "
+    "(504-264-4919), email, or website (theshirtlesshandyman.com) as a "
+    "lead's contact or news. "
 )
 
 # The research features Ryan asked for. Each carries the

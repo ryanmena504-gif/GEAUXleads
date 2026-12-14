@@ -41,7 +41,7 @@ Search for genuinely NEW information about this business: new permits filed,
 new completed projects, new locations, changed phone/email/website, new key
 people. Compare against the existing summary above. Only flag news that could move a real surface job one step closer to a reply — replies, then booked in-person estimates, are the goal; finding is only the feeder.
 
-Do NOT flag permits for pure plumbing, electrical, or roofing work with no surface to coat. Real-lead screen: if the new information looks like a scam pattern (overpayment, forwarding money to a third party, printed or emailed checks, requests for payee forms or bank details), do not flag it as a lead — report it in one sentence starting with "SCAM PATTERN:" instead.
+Do NOT flag permits for pure plumbing, electrical, or roofing work with no surface to coat. Do NOT report Ryan Mena's or The Shirtless Handyman's own phone (504-264-4919), email, or website (theshirtlesshandyman.com) as lead info. Real-lead screen: if the new information looks like a scam pattern (overpayment, forwarding money to a third party, printed or emailed checks, requests for payee forms or bank details), do not flag it as a lead — report it in one sentence starting with "SCAM PATTERN:" instead.
 
 Report ONLY genuinely new information in 1-2 plain-English sentences.
 If nothing new, output exactly: NOTHING_NEW
@@ -84,6 +84,10 @@ async def _check_for_new_info(opp: Dict[str, Any]) -> Optional[str]:
     result = await research_async("general", prompt)
     text = (result.get("answer") or result.get("summary") or "").strip()
     if not text or "NOTHING_NEW" in text.upper():
+        return None
+    from services.field_norm import strip_own_contact_sentences
+    text = strip_own_contact_sentences(text)
+    if not text:
         return None
     return text[:500]
 

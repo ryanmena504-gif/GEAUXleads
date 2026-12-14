@@ -2469,23 +2469,35 @@ async def fresh_intel(limit: int = 20):
     record; this endpoint surfaces them newest-first for the Fresh Intel
     section. The flag is cleared when the user re-runs the portfolio check.
     """
+    from services.field_norm import strip_own_contact_sentences
+
     svc = get_opportunity_service()
     items = [
         o for o in await _bg(svc.list, )
         if o.get("flag_new_info") and o.get("status") not in ("dead", "do_not_contact")
     ]
     items.sort(key=lambda o: str(o.get("new_info_date") or ""), reverse=True)
+    cap = max(1, min(limit, 50))
     out = []
-    for o in items[: max(1, min(limit, 50))]:
+    for o in items:
+        raw_summary = o.get("new_info_summary")
+        if raw_summary:
+            summary = strip_own_contact_sentences(raw_summary)
+            if not summary:
+                continue
+        else:
+            summary = raw_summary
         out.append({
             "id": o.get("id"),
             "name": o.get("name"),
             "company": o.get("company"),
             "lane": o.get("lane"),
             "status": o.get("status"),
-            "new_info_summary": o.get("new_info_summary"),
+            "new_info_summary": summary,
             "new_info_date": o.get("new_info_date"),
         })
+        if len(out) >= cap:
+            break
     return {"items": out, "count": len(out)}
 
 

@@ -39,11 +39,16 @@ from services.field_norm import (
     clean_text,
     contact_column_filled,
     format_phone,
+    is_own_email,
+    is_own_name,
+    is_own_phone,
+    is_own_url,
     is_valid_email,
     is_valid_phone,
     normalize_email,
     resolved_email,
     resolved_phone,
+    strip_own_contact_sentences,
 )
 
 # Enrichment status values. "Research failed" is not in the base select
@@ -464,11 +469,24 @@ def build_research_updates(
         }
     source = _contact_source(parsed.get("contact_source"), opp)
     name = _person_or_text(parsed.get("owner_name"))
+    if name and is_own_name(name):
+        name = None
     mailing = _person_or_text(parsed.get("mailing_address"), max_len=200)
-    phone = format_phone(parsed.get("phone")) if is_valid_phone(parsed.get("phone")) else None
-    email = normalize_email(parsed.get("email")) if is_valid_email(parsed.get("email")) else None
-    url = clean_http_url(parsed.get("source_url"))
-    context = clean_text(parsed.get("entity_context"))
+    raw_phone = parsed.get("phone")
+    phone = (
+        format_phone(raw_phone)
+        if is_valid_phone(raw_phone) and not is_own_phone(raw_phone)
+        else None
+    )
+    raw_email = parsed.get("email")
+    email = (
+        normalize_email(raw_email)
+        if is_valid_email(raw_email) and not is_own_email(raw_email)
+        else None
+    )
+    raw_url = clean_http_url(parsed.get("source_url"))
+    url = raw_url if raw_url and not is_own_url(raw_url) else None
+    context = strip_own_contact_sentences(clean_text(parsed.get("entity_context")))
     scam = _looks_like_scam(context)
 
     updates: Dict[str, Any] = {}
@@ -601,6 +619,8 @@ def build_name_updates(
     saves those when Ryan taps Save. "Who runs this?" only has a name.
     """
     name = parse_decision_maker_name(answer)
+    if name and is_own_name(name):
+        name = None
     mailing = parse_labeled_line(answer, "MAILING")
     updates: Dict[str, Any] = {}
     _fill(updates, opp, "decision_maker", name, force)

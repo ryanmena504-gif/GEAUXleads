@@ -111,15 +111,37 @@ def parse_result(answer: str) -> Dict[str, Optional[str]]:
     if confidence:
         lowered = confidence.lower()
         confidence = {"high": "High", "medium": "Medium", "low": "Low"}.get(lowered)
+    from services.field_norm import (
+        is_own_email,
+        is_own_name,
+        is_own_phone,
+        is_own_url,
+        strip_own_contact_sentences,
+    )
+
+    owner_name = _clean(data.get("owner_name"))
+    if owner_name and is_own_name(owner_name):
+        owner_name = None
+    phone = _clean(data.get("phone"))
+    if phone and is_own_phone(phone):
+        phone = None
+    email = _clean(data.get("email"))
+    if email and is_own_email(email):
+        email = None
+    source_url = _clean(data.get("source_url"))
+    if source_url and is_own_url(source_url):
+        source_url = None
+    entity_context = strip_own_contact_sentences(_clean(data.get("entity_context")))
+
     return {
-        "owner_name": _clean(data.get("owner_name")),
-        "phone": _clean(data.get("phone")),
-        "email": _clean(data.get("email")),
+        "owner_name": owner_name,
+        "phone": phone,
+        "email": email,
         "mailing_address": _clean(data.get("mailing_address")),
         "contact_source": source,
-        "source_url": _clean(data.get("source_url")),
+        "source_url": source_url,
         "confidence": confidence,
-        "entity_context": _clean(data.get("entity_context")),
+        "entity_context": entity_context,
     }
 
 
@@ -159,9 +181,12 @@ async def run_contact_finder(opp: Dict[str, Any]) -> Dict[str, Optional[str]]:
     parsed["public_record_phone"] = lookup_public_record_phone(opp)
     # The citation list is a fallback when the model omits source_url.
     if not parsed.get("source_url"):
-        sources = result.get("sources") or []
-        if sources and isinstance(sources[0], dict):
-            parsed["source_url"] = sources[0].get("url")
+        from services.field_norm import is_own_url
+        for src in result.get("sources") or []:
+            url = src.get("url") if isinstance(src, dict) else None
+            if url and not is_own_url(url):
+                parsed["source_url"] = url
+                break
     log.info(
         "Contact Finder: owner=%s phone=%s email=%s source=%s",
         bool(parsed["owner_name"]),

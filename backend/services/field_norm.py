@@ -10,9 +10,11 @@ performs network calls.
 """
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
-from typing import Any, Iterable, List, Optional
+from typing import Any, Iterable, List, Optional, Set
+from urllib.parse import urlparse
 
 # Deliberately permissive: Airtable free-text columns hold values such as
 # "user@example.com (personal)". We extract rather than reject.
@@ -320,3 +322,107 @@ def contains_token(value: Any, tokens: Iterable[str]) -> bool:
         return any(contains_token(v, tokens) for v in value)
     haystack = str(value).lower()
     return any(token in haystack for token in tokens)
+
+
+# ---------------------------------------------------------------- own-contact guard
+# Ryan Mena / The Shirtless Handyman identifiers. Scrapers and AI research
+# helpers sometimes echo our own brand contact info back onto a lead record
+# because our trade context names The Shirtless Handyman. Never treat our
+# own phone, email, domain, or name as a lead's contact or fresh intel.
+_OWN_PHONES_DEFAULT = frozenset({"5042644919"})
+_OWN_EMAILS_DEFAULT = frozenset({
+    "ryanmena@theshirtlesshandyman.com",
+    "ryanmena504@gmail.com",
+    "theshirtlesshandyman@gmail.com",
+})
+_OWN_DOMAINS_DEFAULT = ("theshirtlesshandyman.com",)
+_OWN_NAMES_DEFAULT = frozenset({
+    "ryan mena",
+    "the shirtless handyman",
+    "shirtless handyman",
+})
+_PHONE_CHUNK_RE = re.compile(r"(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:\r?\n)+|(?<=[.!?])\s+")
+
+
+def _own_phones() -> Set[str]:
+    phones = set(_OWN_PHONES_DEFAULT)
+    for env_key in ("OWNER_PHONE", "LEAD_NOTIFICATION_PHONE"):
+        digits = phone_digits(os.environ.get(env_key))
+        if digits and len(digits) == _NANP_LEN:
+            phones.add(digits)
+    return phones
+
+
+def is_own_phone(value: Any) -> bool:
+    """True when `value` matches Ryan's own business phone."""
+    digits = phone_digits(value)
+    return bool(digits and digits in _own_phones())
+
+
+def is_own_email(value: Any) -> bool:
+    """True when `value` is one of Ryan's own emails or uses his domain."""
+    email = normalize_email(value)
+    if not email:
+        return False
+    if email in _OWN_EMAILS_DEFAULT:
+        return True
+    _, _, host = email.partition("@")
+    return any(host == d or host.endswith("." + d) for d in _OWN_DOMAINS_DEFAULT)
+
+
+def is_own_url(value: Any) -> bool:
+    """True when `value` points to Ryan's own domain."""
+    text = clean_text(value)
+    if not text:
+        return False
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in _OWN_DOMAINS_DEFAULT)
+
+
+def is_own_name(value: Any) -> bool:
+    """True when `value` is Ryan Mena or The Shirtless Handyman."""
+    norm = normalize_name(value)
+    return bool(norm and norm in _OWN_NAMES_DEFAULT)
+
+
+def contains_own_contact(value: Any) -> bool:
+    """True when free text contains Ryan's phone, email, or website domain."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    lowered = value.lower()
+    if any(domain in lowered for domain in _OWN_DOMAINS_DEFAULT):
+        return True
+    for match in _EMAIL_RE.findall(value):
+        if is_own_email(match):
+            return True
+    own_phones = _own_phones()
+    for match in _PHONE_CHUNK_RE.findall(value):
+        digits = phone_digits(match)
+        if digits and digits in own_phones:
+            return True
+    return False
+
+
+def strip_own_contact_sentences(value: Any) -> Optional[str]:
+    """Drop sentences/lines that leak Ryan's own phone, email, or domain.
+
+    Returns None when nothing remains after filtering.
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if not contains_own_contact(text):
+        return text
+    kept = [
+        part.strip()
+        for part in _SENTENCE_SPLIT_RE.split(text)
+        if part.strip() and not contains_own_contact(part)
+    ]
+    cleaned = " ".join(kept).strip()
+    return cleaned or None
