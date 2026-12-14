@@ -49,7 +49,22 @@ import {
   UserSearch,
   RefreshCcw,
   Ban,
+  Pencil,
+  Plus,
+  Loader2,
 } from "lucide-react";
+
+const TOUCH_TYPE_OPTIONS = [
+  { value: "email", label: "Email" },
+  { value: "call", label: "Call" },
+  { value: "text", label: "Text" },
+  { value: "note", label: "Note" },
+  { value: "research", label: "Research" },
+  { value: "estimate", label: "Estimate" },
+];
+
+const inlineInputCls =
+  "w-full bg-transparent border bh-hairline rounded h-9 px-2.5 text-sm text-[var(--bh-ink)] focus:border-amber-500/50 outline-none";
 
 const ACTION_BUTTONS = [
   { label: "Get more info first", status: "Needs research", icon: Search, tone: "ghost" },
@@ -106,6 +121,9 @@ const activityIcon = (t) => {
     call: Phone,
     text: Send,
     email: Mail,
+    outreach: Send,
+    reply: Mail,
+    note: FileText,
     research: Search,
     estimate: FileText,
     outcome: Trophy,
@@ -221,11 +239,83 @@ const OpportunityDetail = () => {
   const [passOpen, setPassOpen] = useState(false);
   const [draftOpen, setDraftOpen] = useState(false);
   const [releasing, setReleasing] = useState(false);
+  const [editingContact, setEditingContact] = useState(false);
+  const [savingContact, setSavingContact] = useState(false);
+  const [contactForm, setContactForm] = useState({
+    decision_maker: "",
+    company: "",
+    phone: "",
+    email: "",
+  });
+  const [touchType, setTouchType] = useState("email");
+  const [touchNote, setTouchNote] = useState("");
+  const [loggingTouch, setLoggingTouch] = useState(false);
   const airtableUrlFor = useAirtableRecordUrl();
 
   useEffect(() => {
+    setEditingContact(false);
+    setTouchNote("");
     api.getOpportunity(id).then(setOpp).catch(() => setOpp(null));
   }, [id]);
+
+  const openContactEdit = () => {
+    setContactForm({
+      decision_maker: opp?.decision_maker || "",
+      company: opp?.company || "",
+      phone: pickPhone(opp) || "",
+      email: pickEmail(opp) || "",
+    });
+    setEditingContact(true);
+  };
+
+  const saveContact = async (e) => {
+    e.preventDefault();
+    const patch = {};
+    const pairs = [
+      ["decision_maker", opp?.decision_maker || ""],
+      ["company", opp?.company || ""],
+      ["phone", pickPhone(opp) || ""],
+      ["email", pickEmail(opp) || ""],
+    ];
+    for (const [key, prev] of pairs) {
+      const next = (contactForm[key] || "").trim();
+      if (next !== String(prev || "").trim()) {
+        patch[key] = next;
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      setEditingContact(false);
+      return;
+    }
+    setSavingContact(true);
+    try {
+      const updated = await api.updateFields(id, patch);
+      setOpp(updated);
+      setEditingContact(false);
+      toast.success("Contact details saved");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Could not save contact details");
+    } finally {
+      setSavingContact(false);
+    }
+  };
+
+  const logManualTouch = async (e) => {
+    e.preventDefault();
+    const trimmed = touchNote.trim();
+    if (!trimmed) return;
+    setLoggingTouch(true);
+    try {
+      const updated = await api.addActivity(id, touchType, trimmed);
+      setOpp(updated);
+      setTouchNote("");
+      toast.success("Touch logged to Activity Timeline");
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || "Could not log touch");
+    } finally {
+      setLoggingTouch(false);
+    }
+  };
 
   const releaseHold = async () => {
     setReleasing(true);
@@ -683,11 +773,97 @@ const OpportunityDetail = () => {
 
             {/* Contact */}
             <section className="bh-surface rounded-md p-5">
-              <SectionHeading title="Who to talk to" />
+              <div className="flex items-baseline justify-between mb-3 gap-2">
+                <h3 className="font-display text-lg font-bold text-[var(--bh-ink)]">Who to talk to</h3>
+                {!editingContact && (
+                  <button
+                    type="button"
+                    onClick={openContactEdit}
+                    data-testid="edit-contact-btn"
+                    className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 h-7 rounded border bh-hairline text-[var(--bh-ink-2)] hover:bg-[var(--bh-surface-2)] transition-colors"
+                  >
+                    <Pencil size={11} /> Edit contact
+                  </button>
+                )}
+              </div>
               <div className="mb-3 flex flex-wrap items-center gap-2">
                 <ContactStatusChip record={opp} testId={`opp-contact-status-${opp.id}`} />
                 <ContactSourceChip opp={opp} />
               </div>
+              {editingContact ? (
+                <form onSubmit={saveContact} data-testid="contact-edit-form" className="mb-4 rounded-md border bh-hairline p-3.5 space-y-3">
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="bh-eyebrow block mb-1" htmlFor="contact-dm">Decision maker / Contact name</label>
+                      <input
+                        id="contact-dm"
+                        type="text"
+                        value={contactForm.decision_maker}
+                        onChange={(e) => setContactForm((s) => ({ ...s, decision_maker: e.target.value }))}
+                        placeholder="e.g., Raymond Armant"
+                        data-testid="input-contact-decision-maker"
+                        className={inlineInputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className="bh-eyebrow block mb-1" htmlFor="contact-company">Company</label>
+                      <input
+                        id="contact-company"
+                        type="text"
+                        value={contactForm.company}
+                        onChange={(e) => setContactForm((s) => ({ ...s, company: e.target.value }))}
+                        placeholder="e.g., Trapolin-Peer Architects"
+                        data-testid="input-contact-company"
+                        className={inlineInputCls}
+                      />
+                    </div>
+                    <div>
+                      <label className="bh-eyebrow block mb-1" htmlFor="contact-phone">Phone</label>
+                      <input
+                        id="contact-phone"
+                        type="tel"
+                        value={contactForm.phone}
+                        onChange={(e) => setContactForm((s) => ({ ...s, phone: e.target.value }))}
+                        placeholder="(504) 555-0100"
+                        data-testid="input-contact-phone"
+                        className={inlineInputCls + " mono"}
+                      />
+                    </div>
+                    <div>
+                      <label className="bh-eyebrow block mb-1" htmlFor="contact-email">Email</label>
+                      <input
+                        id="contact-email"
+                        type="email"
+                        value={contactForm.email}
+                        onChange={(e) => setContactForm((s) => ({ ...s, email: e.target.value }))}
+                        placeholder="name@company.com"
+                        data-testid="input-contact-email"
+                        className={inlineInputCls}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingContact(false)}
+                      disabled={savingContact}
+                      data-testid="cancel-contact-btn"
+                      className="h-8 px-3 rounded border bh-hairline text-xs font-medium text-[var(--bh-ink-2)] hover:bg-[var(--bh-surface-2)]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingContact}
+                      data-testid="save-contact-btn"
+                      className="h-8 px-3 rounded bg-amber-500 text-neutral-950 hover:bg-amber-400 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      {savingContact ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                      Save contact
+                    </button>
+                  </div>
+                </form>
+              ) : null}
               <div className="grid sm:grid-cols-2 gap-x-6">
                 <KV label="Decision maker" value={opp.decision_maker} testId="kv-decision-maker" />
                 <KV label="Phone" value={pickPhone(opp)} mono testId="kv-phone" />
@@ -795,6 +971,46 @@ const OpportunityDetail = () => {
           <div className="space-y-6">
             <section className="bh-surface rounded-md p-5">
               <SectionHeading code="Section / 04" title="Activity Timeline" />
+              <form
+                onSubmit={logManualTouch}
+                data-testid="activity-log-form"
+                className="mb-5 pb-4 border-b bh-hairline space-y-2.5"
+              >
+                <div className="bh-eyebrow">Log a touch or note</div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={touchType}
+                    onChange={(e) => setTouchType(e.target.value)}
+                    aria-label="Touch type"
+                    data-testid="input-activity-type"
+                    className="h-8 bg-transparent border bh-hairline rounded px-2 text-xs text-[var(--bh-ink)] focus:border-amber-500/50 outline-none"
+                  >
+                    {TOUCH_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </select>
+                  <span className="text-[11px] text-[var(--bh-ink-mute)]">
+                    Appends to Activity Log
+                  </span>
+                </div>
+                <textarea
+                  rows={2}
+                  value={touchNote}
+                  onChange={(e) => setTouchNote(e.target.value)}
+                  placeholder="e.g., Touch 1 emailed Raymond Armant (rarmant@trapolinpeer.com)"
+                  data-testid="input-activity-note"
+                  className="w-full bg-transparent border bh-hairline rounded p-2 text-sm text-[var(--bh-ink)] focus:border-amber-500/50 outline-none resize-y leading-relaxed"
+                />
+                <button
+                  type="submit"
+                  disabled={!touchNote.trim() || loggingTouch}
+                  data-testid="submit-activity-btn"
+                  className="h-8 px-3 rounded bg-amber-500 text-neutral-950 hover:bg-amber-400 text-xs font-medium inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {loggingTouch ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
+                  Log touch
+                </button>
+              </form>
               <ol className="relative border-l bh-hairline pl-5 space-y-4">
                 {(opp.activity_timeline || []).map((a, i) => {
                   const Icon = activityIcon(a.type);

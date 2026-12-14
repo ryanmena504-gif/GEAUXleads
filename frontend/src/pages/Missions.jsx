@@ -7,7 +7,7 @@ import MissionBadge from "@/components/MissionBadge";
 import StatusBadge from "@/components/StatusBadge";
 import { api } from "@/lib/api";
 import { MISSIONS } from "@/lib/constants";
-import { moneyDisplay } from "@/lib/formatters";
+import { moneyDisplay, parseCalendarDate } from "@/lib/formatters";
 import { queueBucket } from "@/lib/queue";
 import { phoneTextMission } from "@/lib/mailDoor";
 import { CheckCircle2, Clock } from "lucide-react";
@@ -70,9 +70,11 @@ const Missions = () => {
         const briefDue = new Set(
           (due?.items || []).map((r) => r.opportunity_id || r.opportunity?.id),
         );
-        const followUpDue = (o) =>
-          briefDue.has(o.id) ||
-          (!!o.next_follow_up && new Date(o.next_follow_up) <= endOfToday);
+        const followUpDue = (o) => {
+          if (briefDue.has(o.id)) return true;
+          const d = parseCalendarDate(o.next_follow_up);
+          return Boolean(d) && d <= endOfToday;
+        };
         const groups = Object.fromEntries(MISSIONS.map((m) => [m, []]));
         (all || []).forEach((o) => {
           // Closed records and snoozed ones (mission = "Wait") never show.

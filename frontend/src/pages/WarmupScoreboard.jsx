@@ -2,15 +2,9 @@ import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import TopHeader from "@/components/TopHeader";
 import { api } from "@/lib/api";
+import { fmtDateShort as fmtDate } from "@/lib/formatters";
 import { Flame, MessageCircleReply, CalendarClock, Trophy, ChevronRight, Inbox } from "lucide-react";
 import clsx from "clsx";
-
-const fmtDate = (iso) => {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "—";
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-};
 
 const TouchCard = ({ touch }) => {
   const { touch: n, reached, replied, reply_rate_pct } = touch;

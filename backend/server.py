@@ -196,6 +196,9 @@ class FieldUpdate(BaseModel):
     outcome: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[str] = None
+    notes: Optional[str] = None
+    decision_maker: Optional[str] = None
+    company: Optional[str] = None
 
 
 class ResultUpdate(BaseModel):
@@ -626,6 +629,11 @@ async def update_fields(opp_id: str, body: FieldUpdate):
         if not normalized or not is_valid_email(normalized):
             raise HTTPException(status_code=422, detail="That email address doesn't look valid")
         payload["email"] = normalized
+    for text_key in ("decision_maker", "company"):
+        if text_key in payload and isinstance(payload[text_key], str):
+            payload[text_key] = payload[text_key].strip()
+    if "notes" in payload and isinstance(payload["notes"], str):
+        payload["notes"] = payload["notes"].strip()
     if hasattr(svc, "update_fields"):
         try:
             updated = await _bg(svc.update_fields, opp_id, payload)
@@ -638,7 +646,7 @@ async def update_fields(opp_id: str, body: FieldUpdate):
             raise HTTPException(status_code=404, detail="Opportunity not found")
         if "status" in payload:
             updated = await _bg(svc.update_status, opp_id, payload["status"])
-        for k in ("ryans_decision", "next_follow_up", "outcome"):
+        for k in ("ryans_decision", "next_follow_up", "outcome", "notes", "decision_maker", "company", "phone", "email"):
             if k in payload and updated is not None:
                 updated[k] = payload[k]
     if not updated:

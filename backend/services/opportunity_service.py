@@ -234,10 +234,12 @@ class SampleOpportunityService:
         return self._with_attempts(opp)
 
     def _append_activity(self, opp: Dict[str, Any], type_: str, note: Optional[str]):
+        clean_type = (type_ or "note").replace("|", "/").replace("\r", " ").replace("\n", " ").strip() or "note"
+        clean_note = " ".join((note or "").splitlines()).strip()
         timeline = opp.setdefault("activity_timeline", [])
         timeline.insert(0, {
-            "type": type_,
-            "note": note or "",
+            "type": clean_type,
+            "note": clean_note,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
 

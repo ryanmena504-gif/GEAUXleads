@@ -351,6 +351,7 @@ EDITABLE_FIELDS = {
     "Contact phone",
     "Contact email",
     "Contact name",
+    "Contact company",
     "Owner Mailing Address",
     "contact confidence",
     "Enrichment status",
@@ -404,6 +405,7 @@ WRITE_ALIAS: Dict[str, str] = {
     "phone": "Contact phone",
     "email": "Contact email",
     "decision_maker": "Contact name",
+    "company": "Contact company",
     "owner": "Owner",
     "owner_mailing_address": "Owner Mailing Address",
     "contact_confidence": "contact confidence",
@@ -1557,7 +1559,9 @@ class AirtableOpportunityService:
         except Exception as e:  # noqa: BLE001
             log.warning("Airtable: could not read Activity Log for %s: %s", opp_id, e)
             current = ""
-        entry = f"{datetime.now(timezone.utc).isoformat()} | {type_} | {note or ''}"
+        clean_type = (type_ or "note").replace("|", "/").replace("\r", " ").replace("\n", " ").strip() or "note"
+        clean_note = " ".join((note or "").splitlines()).strip()
+        entry = f"{datetime.now(timezone.utc).isoformat()} | {clean_type} | {clean_note}"
         new_log = f"{current}\n{entry}" if current else entry
         return self.update_fields(opp_id, {"activity_log": new_log})
 

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { fmtDate } from "@/lib/formatters";
@@ -19,8 +19,8 @@ const OUTCOME_OPTIONS = [
   "No response",
 ];
 
-const FieldRow = ({ label, children, testId }) => (
-  <div className="py-2 border-b bh-hairline last:border-b-0" data-testid={testId}>
+const FieldRow = ({ label, children, testId, className = "" }) => (
+  <div className={`py-2 border-b bh-hairline last:border-b-0 ${className}`} data-testid={testId}>
     <div className="mono text-[10px] uppercase tracking-widest text-neutral-500">
       {label}
     </div>
@@ -29,7 +29,10 @@ const FieldRow = ({ label, children, testId }) => (
 );
 
 const inputCls =
-  "w-full bg-transparent border bh-hairline rounded h-9 px-2.5 text-sm text-neutral-100 focus:border-amber-500/50 outline-none";
+  "w-full bg-transparent border bh-hairline rounded h-9 px-2.5 text-sm text-[var(--bh-ink)] focus:border-amber-500/50 outline-none";
+
+const textareaCls =
+  "w-full bg-transparent border bh-hairline rounded p-2.5 text-sm text-[var(--bh-ink)] focus:border-amber-500/50 outline-none resize-y leading-relaxed";
 
 export const EditableDecisionPanel = ({ opp, onUpdated }) => {
   const [saving, setSaving] = useState(null);
@@ -37,16 +40,26 @@ export const EditableDecisionPanel = ({ opp, onUpdated }) => {
     ryans_decision: opp.ryans_decision || "",
     next_follow_up: opp.next_follow_up ? opp.next_follow_up.slice(0, 10) : "",
     outcome: opp.outcome || "",
+    notes: opp.notes || "",
   });
+
+  useEffect(() => {
+    setLocal({
+      ryans_decision: opp.ryans_decision || "",
+      next_follow_up: opp.next_follow_up ? opp.next_follow_up.slice(0, 10) : "",
+      outcome: opp.outcome || "",
+      notes: opp.notes || "",
+    });
+  }, [opp.id, opp.ryans_decision, opp.next_follow_up, opp.outcome, opp.notes]);
 
   const commit = async (key, value) => {
     setSaving(key);
     try {
-      const updated = await api.updateFields(opp.id, { [key]: value || null });
+      const updated = await api.updateFields(opp.id, { [key]: value ?? "" });
       onUpdated?.(updated);
       toast.success(`${key.replace(/_/g, " ")} saved`);
     } catch (e) {
-      toast.error("Save failed");
+      toast.error(e?.response?.data?.detail || "Save failed");
     } finally {
       setSaving(null);
     }
@@ -68,6 +81,12 @@ export const EditableDecisionPanel = ({ opp, onUpdated }) => {
       commit("next_follow_up", local.next_follow_up);
     }
   };
+  const notesDirty = local.notes.trim() !== (opp.notes || "").trim();
+  const submitNotes = () => {
+    if (notesDirty) {
+      commit("notes", local.notes);
+    }
+  };
 
   return (
     <section className="bh-surface rounded-md p-5" data-testid="decision-panel">
@@ -76,8 +95,8 @@ export const EditableDecisionPanel = ({ opp, onUpdated }) => {
           <div className="mono text-[10px] uppercase tracking-widest text-neutral-500">
             Editable
           </div>
-          <h3 className="font-display text-lg font-bold text-neutral-100">
-            Decision & Follow-up
+          <h3 className="font-display text-lg font-bold text-[var(--bh-ink)]">
+            Decision, Follow-up & Notes
           </h3>
         </div>
         {saving && (
@@ -126,18 +145,46 @@ export const EditableDecisionPanel = ({ opp, onUpdated }) => {
               className={inputCls + " mono"}
             />
             <button
+              type="button"
               onClick={submitFollowUp}
+              disabled={saving === "next_follow_up"}
               data-testid="save-next-follow-up"
-              className="h-9 px-3 rounded bg-amber-500 text-neutral-950 hover:bg-amber-400 text-sm font-medium transition-colors duration-150 inline-flex items-center gap-1"
+              className="h-9 px-3 rounded bg-amber-500 text-neutral-950 hover:bg-amber-400 text-sm font-medium transition-colors duration-150 inline-flex items-center gap-1 disabled:opacity-50"
             >
               <CheckCircle2 size={13} /> Save
             </button>
           </div>
           {opp.next_follow_up && (
-            <div className="mono text-[10px] text-neutral-500 mt-1">
+            <div className="mono text-[10px] text-neutral-500 mt-1" data-testid="current-next-follow-up">
               Currently: {fmtDate(opp.next_follow_up)}
             </div>
           )}
+        </FieldRow>
+
+        <FieldRow label="Notes" testId="field-notes" className="sm:col-span-2">
+          <textarea
+            rows={4}
+            value={local.notes}
+            onChange={(e) => setLocal((s) => ({ ...s, notes: e.target.value }))}
+            placeholder="Add context, architect/GC contacts, site notes, or next steps…"
+            data-testid="input-notes"
+            className={textareaCls}
+          />
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-[var(--bh-ink-mute)]">
+              Saved directly to the Airtable Notes field.
+            </span>
+            <button
+              type="button"
+              onClick={submitNotes}
+              disabled={!notesDirty || saving === "notes"}
+              data-testid="save-notes"
+              className="h-8 px-3 rounded bg-amber-500 text-neutral-950 hover:bg-amber-400 text-xs font-medium transition-colors duration-150 inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {saving === "notes" ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+              Save notes
+            </button>
+          </div>
         </FieldRow>
       </div>
     </section>

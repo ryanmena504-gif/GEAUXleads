@@ -52,10 +52,40 @@ export const moneyDisplay = (opp) => {
   return null;
 };
 
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export const isDateOnly = (iso) =>
+  typeof iso === "string" && DATE_ONLY_RE.test(iso.trim());
+
+/**
+ * Parse a date string without UTC-midnight off-by-one shifts.
+ *
+ * JavaScript's `new Date("2026-12-17")` parses date-only ISO strings as
+ * `2026-12-17T00:00:00Z`, which renders as Dec 16 in America/Chicago.
+ * Constructing local midnight `new Date(year, month - 1, day)` preserves
+ * the exact calendar date in every timezone. Full ISO timestamps with a
+ * time component keep their exact instant.
+ */
+export const parseCalendarDate = (iso) => {
+  if (!iso) return null;
+  if (iso instanceof Date) {
+    return Number.isNaN(iso.getTime()) ? null : iso;
+  }
+  const s = String(iso).trim();
+  if (!s) return null;
+  const m = DATE_ONLY_RE.exec(s);
+  if (m) {
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
 export const fmtDate = (iso) => {
-  if (!iso) return "—";
+  const d = parseCalendarDate(iso);
+  if (!d) return "—";
   try {
-    const d = new Date(iso);
     return d.toLocaleDateString("en-US", {
       month: "short",
       day: "numeric",
@@ -66,10 +96,25 @@ export const fmtDate = (iso) => {
   }
 };
 
+export const fmtDateShort = (iso) => {
+  const d = parseCalendarDate(iso);
+  if (!d) return "—";
+  try {
+    return d.toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+    });
+  } catch (e) {
+    return "—";
+  }
+};
+
 export const fmtDateTime = (iso) => {
   if (!iso) return "—";
+  if (isDateOnly(iso)) return fmtDate(iso);
+  const d = parseCalendarDate(iso);
+  if (!d) return "—";
   try {
-    const d = new Date(iso);
     return d.toLocaleString("en-US", {
       month: "short",
       day: "numeric",
@@ -82,9 +127,9 @@ export const fmtDateTime = (iso) => {
 };
 
 export const fmtRelative = (iso) => {
-  if (!iso) return "—";
+  const d = parseCalendarDate(iso);
+  if (!d) return "—";
   try {
-    const d = new Date(iso);
     const diff = Date.now() - d.getTime();
     const day = 86_400_000;
     if (diff < 60_000) return "just now";
