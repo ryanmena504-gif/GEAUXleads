@@ -7,7 +7,6 @@ import asyncio
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 
 from services import contact_finder_service as finder
 from services import contact_research as research
@@ -26,13 +25,11 @@ from services import field_norm as fn
 ])
 def test_is_own_phone_matches_all_formats(value):
     assert fn.is_own_phone(value)
-    assert not fn.is_valid_phone(value)
 
 
 def test_is_own_phone_allows_real_lead_numbers():
     assert not fn.is_own_phone("504-555-0199")
     assert not fn.is_own_phone(None)
-    assert fn.is_valid_phone("504-555-0199")
 
 
 @pytest.mark.parametrize("value", [
@@ -45,13 +42,11 @@ def test_is_own_phone_allows_real_lead_numbers():
 ])
 def test_is_own_email_blocks_owner_addresses_and_domain(value):
     assert fn.is_own_email(value)
-    assert not fn.is_valid_email(value)
 
 
 def test_is_own_email_allows_real_lead_emails():
     assert not fn.is_own_email("owner@nolabuilders.com")
     assert not fn.is_own_email(None)
-    assert fn.is_valid_email("owner@nolabuilders.com")
 
 
 @pytest.mark.parametrize("value", [
@@ -143,38 +138,18 @@ def test_publish_opportunity_contacts_scrubs_own_contacts_and_polluted_new_info(
     assert opp["flag_new_info"] is False
 
 
-def test_patch_fields_rejects_own_phone_and_email(monkeypatch):
-    monkeypatch.setenv("APP_PASSWORD", "pw")
-    monkeypatch.setenv("AIRTABLE_ENABLED", "false")
-    from services.opportunity_service import reset_opportunity_service
-
-    reset_opportunity_service()
-    from server import app
-
-    with TestClient(app) as client:
-        headers = {"x-app-password": "pw"}
-        opp_id = client.get("/api/opportunities", headers=headers).json()[0]["id"]
-
-        for bad_phone in ("504-264-4919", "(504) 230-0550"):
-            res = client.patch(
-                f"/api/opportunities/{opp_id}/fields",
-                json={"phone": bad_phone},
-                headers=headers,
-            )
-            assert res.status_code == 422
-
-        for bad_email in (
-            "ryanmena@theshirtlesshandyman.com",
-            "ryanmena504@gmail.com",
-            "theshirtlesshandyman@gmail.com",
-            "ryanmena@myyahoo.com",
-        ):
-            res = client.patch(
-                f"/api/opportunities/{opp_id}/fields",
-                json={"email": bad_email},
-                headers=headers,
-            )
-            assert res.status_code == 422
+def test_publish_leads_contacts_scrubs_own_contacts():
+    lead = {
+        "contact_phone": "504-264-4919",
+        "phone_number": "504-230-0550",
+        "contact_email": "ryanmena@myyahoo.com",
+        "email": "ryanmena504@gmail.com",
+    }
+    fn.publish_leads_contacts(lead)
+    assert lead["phone"] is None
+    assert lead["contact_phone"] is None
+    assert lead["email"] is None
+    assert lead["contact_email"] is None
 
 
 def test_daily_reviewer_drops_self_scraped_summary(monkeypatch):

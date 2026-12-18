@@ -195,16 +195,14 @@ def phone_digits(value: Any) -> Optional[str]:
 
 
 def is_valid_phone(value: Any) -> bool:
-    """A dialable NANP number for a lead: 10 digits, valid prefix, not Ryan's own."""
+    """A dialable NANP number: 10 digits, valid area/exchange prefix."""
     digits = phone_digits(value)
     if not digits or len(digits) != _NANP_LEN:
         return False
     if len(set(digits)) == 1:  # 0000000000, 5555555555
         return False
     # NANP forbids 0/1 as the leading digit of the area code or the exchange.
-    if digits[0] in "01" or digits[3] in "01":
-        return False
-    return not is_own_phone(digits)
+    return digits[0] not in "01" and digits[3] not in "01"
 
 
 def format_phone(value: Any) -> Optional[str]:
@@ -228,9 +226,7 @@ def is_valid_email(value: Any) -> bool:
     email = normalize_email(value)
     if not email:
         return False
-    if any(token in email for token in _PLACEHOLDER_EMAIL_TOKENS):
-        return False
-    return not is_own_email(email)
+    return not any(token in email for token in _PLACEHOLDER_EMAIL_TOKENS)
 
 
 # ---------------------------------------------------------------- address
