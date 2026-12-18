@@ -7,6 +7,7 @@ import asyncio
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 
 from services import contact_finder_service as finder
 from services import contact_research as research
@@ -19,14 +20,19 @@ from services import field_norm as fn
     "+1 504 264 4919",
     "15042644919",
     "504.264.4919",
+    "504-230-0550",
+    "(504) 230-0550",
+    "+1 504 230 0550",
 ])
 def test_is_own_phone_matches_all_formats(value):
     assert fn.is_own_phone(value)
+    assert not fn.is_valid_phone(value)
 
 
 def test_is_own_phone_allows_real_lead_numbers():
     assert not fn.is_own_phone("504-555-0199")
     assert not fn.is_own_phone(None)
+    assert fn.is_valid_phone("504-555-0199")
 
 
 @pytest.mark.parametrize("value", [
@@ -34,15 +40,18 @@ def test_is_own_phone_allows_real_lead_numbers():
     "info@theshirtlesshandyman.com",
     "RyanMena504@gmail.com",
     "theshirtlesshandyman@gmail.com",
+    "Ryanmena@myyahoo.com",
     "Ryan <ryanmena@theshirtlesshandyman.com>",
 ])
 def test_is_own_email_blocks_owner_addresses_and_domain(value):
     assert fn.is_own_email(value)
+    assert not fn.is_valid_email(value)
 
 
 def test_is_own_email_allows_real_lead_emails():
     assert not fn.is_own_email("owner@nolabuilders.com")
     assert not fn.is_own_email(None)
+    assert fn.is_valid_email("owner@nolabuilders.com")
 
 
 @pytest.mark.parametrize("value", [
@@ -82,6 +91,90 @@ def test_strip_own_contact_sentences_drops_polluted_and_keeps_clean():
     assert fn.strip_own_contact_sentences(mixed) == (
         "New interior renovation permit filed for 3018 N Rampart St."
     )
+
+
+def test_strip_own_contact_sentences_drops_buildzoom_brand_and_yes_stubs():
+    buildzoom_polluted = (
+        "Yes—there is genuinely new public information: The Shirtless Handyman "
+        "now has a public website (theshirtlesshandyman.com) with founder Ryan Mena "
+        "and public contact details (504-264-4919 and ryanmena@theshirtlesshandyman.com). "
+        "Public listings also show a New Orleans address (4112 State St Dr) and an "
+        "active license (46718168K), plus a Seamless Studio upload feature."
+    )
+    assert fn.strip_own_contact_sentences(buildzoom_polluted) is None
+
+    mixed_with_permit = (
+        "The Shirtless Handyman now has an official website at theshirtlesshandyman.com "
+        "with direct contact info (504-264-4919; ryanmena@theshirtlesshandyman.com); "
+        "BuildZoom lists license 46718168K and address 4112 State St Dr, New Orleans, LA 70125. "
+        "City of New Orleans permit data show a 2026 renovation permit for 1941 Port St "
+        "with declared value $14,775 and status In Review."
+    )
+    assert fn.strip_own_contact_sentences(mixed_with_permit) == (
+        "City of New Orleans permit data show a 2026 renovation permit for 1941 Port St "
+        "with declared value $14,775 and status In Review."
+    )
+
+    yes_stub = (
+        "Yes. The Shirtless Handyman site now publicly lists founder Ryan Mena "
+        "with direct contact (504-264-4919 and ryanmena@theshirtlesshandyman.com)."
+    )
+    assert fn.strip_own_contact_sentences(yes_stub) is None
+
+
+def test_publish_opportunity_contacts_scrubs_own_contacts_and_polluted_new_info():
+    opp = {
+        "phone": "504-264-4919",
+        "phone_alt": "504-230-0550",
+        "email": "ryanmena@theshirtlesshandyman.com",
+        "email_alt": "ryanmena@myyahoo.com",
+        "flag_new_info": True,
+        "new_info_summary": (
+            "New public info: The Shirtless Handyman lists 504-264-4919. "
+            "BuildZoom shows license 46718168K at 4112 State St Dr, New Orleans."
+        ),
+    }
+    fn.publish_opportunity_contacts(opp)
+    assert opp["phone"] is None
+    assert opp["contact_phone"] is None
+    assert opp["email"] is None
+    assert opp["contact_email"] is None
+    assert opp["new_info_summary"] is None
+    assert opp["flag_new_info"] is False
+
+
+def test_patch_fields_rejects_own_phone_and_email(monkeypatch):
+    monkeypatch.setenv("APP_PASSWORD", "pw")
+    monkeypatch.setenv("AIRTABLE_ENABLED", "false")
+    from services.opportunity_service import reset_opportunity_service
+
+    reset_opportunity_service()
+    from server import app
+
+    with TestClient(app) as client:
+        headers = {"x-app-password": "pw"}
+        opp_id = client.get("/api/opportunities", headers=headers).json()[0]["id"]
+
+        for bad_phone in ("504-264-4919", "(504) 230-0550"):
+            res = client.patch(
+                f"/api/opportunities/{opp_id}/fields",
+                json={"phone": bad_phone},
+                headers=headers,
+            )
+            assert res.status_code == 422
+
+        for bad_email in (
+            "ryanmena@theshirtlesshandyman.com",
+            "ryanmena504@gmail.com",
+            "theshirtlesshandyman@gmail.com",
+            "ryanmena@myyahoo.com",
+        ):
+            res = client.patch(
+                f"/api/opportunities/{opp_id}/fields",
+                json={"email": bad_email},
+                headers=headers,
+            )
+            assert res.status_code == 422
 
 
 def test_daily_reviewer_drops_self_scraped_summary(monkeypatch):

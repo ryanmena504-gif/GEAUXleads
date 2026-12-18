@@ -109,16 +109,35 @@ def publish_opportunity_contacts(opp: dict) -> None:
     and `email` are the value every reader should use, and
     `contact_phone`/`contact_email` remain the raw Contact columns so a
     later write can tell an empty Contact cell from a legacy fallback.
+
+    Also strips Ryan Mena / The Shirtless Handyman's own contact values
+    and self-scraped Fresh Intel sentences so polluted historical Airtable
+    cells never leak onto opportunity detail pages or API responses.
     """
     contact_phone = clean_text(opp.get("phone"))
     legacy_phone = clean_text(opp.get("phone_alt"))
     contact_email = clean_text(opp.get("email"))
     legacy_email = clean_text(opp.get("email_alt"))
+    if contact_phone and is_own_phone(contact_phone):
+        contact_phone = None
+    if legacy_phone and is_own_phone(legacy_phone):
+        legacy_phone = None
+    if contact_email and is_own_email(contact_email):
+        contact_email = None
+    if legacy_email and is_own_email(legacy_email):
+        legacy_email = None
     opp["contact_phone"] = contact_phone
     opp["phone_number"] = legacy_phone
     opp["contact_email"] = contact_email
     opp["phone"] = contact_phone or legacy_phone
     opp["email"] = contact_email or legacy_email
+
+    raw_new_info = opp.get("new_info_summary")
+    if isinstance(raw_new_info, str) and raw_new_info.strip():
+        cleaned_new_info = strip_own_contact_sentences(raw_new_info)
+        opp["new_info_summary"] = cleaned_new_info
+        if not cleaned_new_info:
+            opp["flag_new_info"] = False
 
 
 def publish_leads_contacts(lead: dict) -> None:
@@ -133,6 +152,14 @@ def publish_leads_contacts(lead: dict) -> None:
     legacy_phone = clean_text(lead.get("phone_number"))
     contact_email = clean_text(lead.get("contact_email"))
     legacy_email = clean_text(lead.get("email"))
+    if contact_phone and is_own_phone(contact_phone):
+        contact_phone = None
+    if legacy_phone and is_own_phone(legacy_phone):
+        legacy_phone = None
+    if contact_email and is_own_email(contact_email):
+        contact_email = None
+    if legacy_email and is_own_email(legacy_email):
+        legacy_email = None
     lead["contact_phone"] = contact_phone
     lead["phone_number"] = legacy_phone
     lead["phone_alt"] = legacy_phone
@@ -168,14 +195,16 @@ def phone_digits(value: Any) -> Optional[str]:
 
 
 def is_valid_phone(value: Any) -> bool:
-    """A dialable NANP number: 10 digits, valid area/exchange prefix."""
+    """A dialable NANP number for a lead: 10 digits, valid prefix, not Ryan's own."""
     digits = phone_digits(value)
     if not digits or len(digits) != _NANP_LEN:
         return False
     if len(set(digits)) == 1:  # 0000000000, 5555555555
         return False
     # NANP forbids 0/1 as the leading digit of the area code or the exchange.
-    return digits[0] not in "01" and digits[3] not in "01"
+    if digits[0] in "01" or digits[3] in "01":
+        return False
+    return not is_own_phone(digits)
 
 
 def format_phone(value: Any) -> Optional[str]:
@@ -199,7 +228,9 @@ def is_valid_email(value: Any) -> bool:
     email = normalize_email(value)
     if not email:
         return False
-    return not any(token in email for token in _PLACEHOLDER_EMAIL_TOKENS)
+    if any(token in email for token in _PLACEHOLDER_EMAIL_TOKENS):
+        return False
+    return not is_own_email(email)
 
 
 # ---------------------------------------------------------------- address
@@ -328,12 +359,14 @@ def contains_token(value: Any, tokens: Iterable[str]) -> bool:
 # Ryan Mena / The Shirtless Handyman identifiers. Scrapers and AI research
 # helpers sometimes echo our own brand contact info back onto a lead record
 # because our trade context names The Shirtless Handyman. Never treat our
-# own phone, email, domain, or name as a lead's contact or fresh intel.
-_OWN_PHONES_DEFAULT = frozenset({"5042644919"})
+# own phone, email, domain, BuildZoom listing, or brand copy as a lead's
+# contact or fresh intel.
+_OWN_PHONES_DEFAULT = frozenset({"5042644919", "5042300550"})
 _OWN_EMAILS_DEFAULT = frozenset({
     "ryanmena@theshirtlesshandyman.com",
     "ryanmena504@gmail.com",
     "theshirtlesshandyman@gmail.com",
+    "ryanmena@myyahoo.com",
 })
 _OWN_DOMAINS_DEFAULT = ("theshirtlesshandyman.com",)
 _OWN_NAMES_DEFAULT = frozenset({
@@ -341,13 +374,34 @@ _OWN_NAMES_DEFAULT = frozenset({
     "the shirtless handyman",
     "shirtless handyman",
 })
+_OWN_TEXT_MARKERS = (
+    "the shirtless handyman",
+    "shirtless handyman",
+    "46718168k",
+    "4112 state st dr",
+    "seamless studio",
+    "blog posts by ryan mena",
+    "founder ryan mena",
+    "ryan mena as founder",
+    "meet ryan",
+)
 _PHONE_CHUNK_RE = re.compile(r"(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}")
 _SENTENCE_SPLIT_RE = re.compile(r"(?:\r?\n)+|(?<=[.!?])\s+")
+_OWN_STUB_RE = re.compile(
+    r"^(?:yes[.!—–\-]*|yes[—–\-,\s]+(?:there is )?(?:genuinely )?new public information(?: has emerged)?[:.]?|\(sources:[^)]*\))$",
+    re.I,
+)
 
 
 def _own_phones() -> Set[str]:
     phones = set(_OWN_PHONES_DEFAULT)
-    for env_key in ("OWNER_PHONE", "LEAD_NOTIFICATION_PHONE"):
+    for env_key in (
+        "OWNER_PHONE",
+        "LEAD_NOTIFICATION_PHONE",
+        "TWILIO_FROM_NUMBER",
+        "MISSED_CALL_FROM_NUMBER",
+        "MISSED_CALL_NOTIFY_NUMBER",
+    ):
         digits = phone_digits(os.environ.get(env_key))
         if digits and len(digits) == _NANP_LEN:
             phones.add(digits)
@@ -355,7 +409,7 @@ def _own_phones() -> Set[str]:
 
 
 def is_own_phone(value: Any) -> bool:
-    """True when `value` matches Ryan's own business phone."""
+    """True when `value` matches Ryan's own cell or Twilio business phone."""
     digits = phone_digits(value)
     return bool(digits and digits in _own_phones())
 
@@ -390,11 +444,13 @@ def is_own_name(value: Any) -> bool:
 
 
 def contains_own_contact(value: Any) -> bool:
-    """True when free text contains Ryan's phone, email, or website domain."""
+    """True when free text contains Ryan's phone, email, domain, or self-scraped brand info."""
     if not isinstance(value, str) or not value.strip():
         return False
     lowered = value.lower()
     if any(domain in lowered for domain in _OWN_DOMAINS_DEFAULT):
+        return True
+    if any(marker in lowered for marker in _OWN_TEXT_MARKERS):
         return True
     for match in _EMAIL_RE.findall(value):
         if is_own_email(match):
@@ -408,9 +464,9 @@ def contains_own_contact(value: Any) -> bool:
 
 
 def strip_own_contact_sentences(value: Any) -> Optional[str]:
-    """Drop sentences/lines that leak Ryan's own phone, email, or domain.
+    """Drop sentences/lines that leak Ryan's own phone, email, domain, or brand listing.
 
-    Returns None when nothing remains after filtering.
+    Returns None when nothing substantive remains after filtering.
     """
     if not isinstance(value, str):
         return None
@@ -422,7 +478,9 @@ def strip_own_contact_sentences(value: Any) -> Optional[str]:
     kept = [
         part.strip()
         for part in _SENTENCE_SPLIT_RE.split(text)
-        if part.strip() and not contains_own_contact(part)
+        if part.strip()
+        and not contains_own_contact(part)
+        and not _OWN_STUB_RE.fullmatch(part.strip())
     ]
     cleaned = " ".join(kept).strip()
     return cleaned or None
