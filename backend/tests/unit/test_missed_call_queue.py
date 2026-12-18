@@ -284,7 +284,7 @@ def test_cooldown_survives_a_restart_through_the_outreach_log(monkeypatch, creat
 
 
 def test_stop_text_with_no_lead_is_remembered(monkeypatch, created, logged):
-    texts.handle_inbound({"From": CALLER, "Body": "STOP", "MessageSid": "SMabc"}, [], Journal())
+    texts.handle_inbound({"From": CALLER, "Body": "STOP", "MessageSid": "SMabc"}, [], Journal(), now=NOW)
     assert any(queue.STOP_NOTE in row["label"] for row in logged)
     assert queue.opted_out(DIGITS)
 
@@ -296,6 +296,7 @@ def test_inbound_reply_with_a_project_creates_a_lead_end_to_end(created, logged)
         {"From": CALLER, "Body": "Need a bathroom redone in Mid-City", "MessageSid": "SMx"},
         [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
         reply=lambda to, body: replies.append(body) or "SMr",
+        now=NOW,
     )
     assert len(created) == 1 and created[0]["Priority"] == "Hot"
     assert len(alerts) == 1
@@ -305,22 +306,22 @@ def test_inbound_real_text_alerts_once_and_stop_does_not(created, logged):
     alerts = []
     texts.handle_inbound(
         {"From": CALLER, "Body": "Can you look at my floor", "MessageSid": "SM1"},
-        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa", now=NOW,
     )
     assert len(alerts) == 1 and "floor" in alerts[0]
     texts.handle_inbound(
         {"From": CALLER, "Body": "ok thanks", "MessageSid": "SM2"},
-        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa", now=NOW,
     )
     assert len(alerts) == 1
     texts.handle_inbound(
         {"From": CALLER, "Body": "Actually this is urgent, there is a leak", "MessageSid": "SM3"},
-        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa", now=NOW,
     )
     assert len(alerts) == 2 and alerts[1].startswith("URGENT")
     texts.handle_inbound(
         {"From": "+15045550199", "Body": "STOP", "MessageSid": "SM4"},
-        [], Journal(), alert=lambda body: alerts.append(body) or "SMa",
+        [], Journal(), alert=lambda body: alerts.append(body) or "SMa", now=NOW,
     )
     assert len(alerts) == 2
 
@@ -330,7 +331,7 @@ def test_inbound_from_do_not_contact_does_not_alert_even_when_urgent(created, lo
     lead = {"id": "recDNC", "phone": DIGITS, "status": "Do Not Contact", "notes": ""}
     texts.handle_inbound(
         {"From": CALLER, "Body": "emergency leak in the bathroom", "MessageSid": "SMd"},
-        [lead], Journal([lead]), alert=lambda body: alerts.append(body) or "SMa",
+        [lead], Journal([lead]), alert=lambda body: alerts.append(body) or "SMa", now=NOW,
     )
     assert alerts == []
 
@@ -342,6 +343,7 @@ def test_inbound_reply_without_a_project_makes_no_lead_but_asks_once(created, lo
         {"From": CALLER, "Body": "who dis", "MessageSid": "SMx"}, [], Journal(),
         alert=lambda body: alerts.append(body) or "SMa",
         reply=lambda to, body: replies.append(body) or "SMr",
+        now=NOW,
     )
     assert created == []
     assert len(alerts) == 1
