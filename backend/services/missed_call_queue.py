@@ -72,12 +72,68 @@ def reset_state() -> None:
         _PARKED.clear()
 
 
+# Numbers on the Airtable Suppression List (Active rows). Ryan's friends and
+# family go there, so a personal contact who calls the shop line never gets
+# the missed-call text, the intake invite, an AI call or a follow-up. The
+# list is read at most every few minutes; if Airtable can't be read, the last
+# good copy stays in force.
+SUPPRESSION_TTL = timedelta(minutes=10)
+_SUPPRESSION_FIELDS = ("Suppression Key", "Active")
+_suppression_cache: Dict[str, Any] = {"digits": set(), "at": None}
+_suppression_lock = threading.Lock()
+
+
+def _load_suppression_rows() -> List[Dict[str, Any]]:
+    from services.airtable_client import make_api
+
+    key = os.environ.get("AIRTABLE_API_KEY") or ""
+    if not key:
+        return []
+    table = make_api(key).base("appuyAHSSzJrPWlec").table("Suppression List")
+    return list(table.all(fields=list(_SUPPRESSION_FIELDS)))
+
+
+def suppression_digits_from_rows(rows: List[Dict[str, Any]]) -> set:
+    """10-digit numbers from Active Suppression List rows."""
+    found = set()
+    for row in rows or []:
+        fields = row.get("fields") or {}
+        if not fields.get("Active"):
+            continue
+        digits = phone_digits(str(fields.get("Suppression Key") or ""))
+        if digits and len(digits) >= 10:
+            found.add(digits[-10:])
+    return found
+
+
+def suppression_list_digits(now: Optional[datetime] = None, loader=None) -> set:
+    if os.environ.get("AIRTABLE_ENABLED", "").lower() != "true" and loader is None:
+        return set()
+    now = now or datetime.now(timezone.utc)
+    with _suppression_lock:
+        at = _suppression_cache["at"]
+        if at is not None and now - at < SUPPRESSION_TTL:
+            return set(_suppression_cache["digits"])
+    try:
+        digits = suppression_digits_from_rows((loader or _load_suppression_rows)())
+    except Exception as e:  # noqa: BLE001 - keep the last good copy
+        log.warning("Suppression List read failed: %s", type(e).__name__)
+        with _suppression_lock:
+            _suppression_cache["at"] = now
+            return set(_suppression_cache["digits"])
+    with _suppression_lock:
+        _suppression_cache["digits"] = digits
+        _suppression_cache["at"] = now
+    return set(digits)
+
+
 def blocklist_digits() -> set:
     found = set(BLOCKLIST_DEFAULTS)
     for part in (os.environ.get("MISSED_CALL_BLOCKLIST") or "").split(","):
         digits = phone_digits(part)
         if digits:
             found.add(digits[-10:])
+    found |= suppression_list_digits()
     return found
 
 
