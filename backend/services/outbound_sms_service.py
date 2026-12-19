@@ -130,6 +130,7 @@ def handle_inbound(
     svc: Any,
     alert: Optional[Callable[[str], Optional[str]]] = None,
     reply: Optional[Callable[[str, str], Optional[str]]] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """STOP and START update the lead. HELP gets one info reply. Any other
     text is logged and sent to Ryan; a text-first caller whose reply is
@@ -175,6 +176,7 @@ def handle_inbound(
             queue.park(
                 queue.PARKED_TEXT, digits,
                 queue.STOP_NOTE if action == "stop" else queue.START_NOTE,
+                when=now,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("Parking STOP/START failed: %s", type(exc).__name__)
@@ -198,7 +200,7 @@ def handle_inbound(
     if not body and not media:
         log.info("Inbound SMS action=ignored matches=0")
         return {"action": "ignored", "matched": 0}
-    lead_id = persist_text(digits=digits, body=body, media=media, leads=leads, svc=svc)
+    lead_id = persist_text(digits=digits, body=body, media=media, leads=leads, svc=svc, now=now)
     matches = match_leads(digits, leads) if digits else []
     try:
         from services import lockin_service
@@ -212,7 +214,7 @@ def handle_inbound(
     urgent = text_is_urgent(body)
     if alerts_suppressed(digits, matches):
         log.info("Inbound SMS not forwarded: opted out")
-    elif claim_inbound_alert(digits, urgent=urgent):
+    elif claim_inbound_alert(digits, urgent=urgent, now=now):
         try:
             alert_body = inbound_alert(digits, body, media, matches[0] if matches else None)
             if urgent:
@@ -226,7 +228,7 @@ def handle_inbound(
     followup = None
     try:
         followup = text_first_followup(digits, body, media, leads, svc, lead_id,
-                                       send_caller=reply)
+                                       now=now, send_caller=reply)
     except Exception as exc:  # noqa: BLE001 - the reply is already saved and forwarded
         log.warning("Text-first follow-up failed: %s", type(exc).__name__)
     log.info("Inbound SMS action=reply matches=%s followup=%s", len(matches), bool(followup))
