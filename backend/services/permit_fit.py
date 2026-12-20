@@ -69,6 +69,65 @@ _EXTERIOR = re.compile(
     r"|\bexterior\s+paint\b|\bwindow\s+replacement\b|\bnew\s+windows\b",
     re.IGNORECASE,
 )
+# Structure and outside work that is never a surface job, even on a RENO permit.
+_STRUCTURE = re.compile(
+    r"\b(?:foundation|shoring|leveling|levelling|elevat(?:e|ed|ing|ion)|underpinning|"
+    r"shutters?|guard\s*rails?|hand\s*rails?|decks?|patios?|porch(?:es)?|galler(?:y|ies)|"
+    r"masonry|site\s+wall|retaining\s+wall|sewer|planters?|antennas?|t-mobile|verizon|"
+    r"cell\s+site|wireless\s+facility|change\s+of\s+address)\b",
+    re.IGNORECASE,
+)
+# Commercial uses Ryan passes on. Bathroom words do not rescue these.
+_COMMERCIAL = re.compile(
+    r"\b(?:restaurants?|caf(?:e|\u00e9)s?|coffee\s+shops?|bar\s+(?:top|equipment|area)|"
+    r"hotel|guest\s+rooms?|lobby|office\s+(?:space|use|building|suite)|business\s+center|"
+    r"fedex|dental|medical|clinic|hospital|cath\s+lab|school|classrooms?|convention\s+center|"
+    r"retail|tenant\s+(?:build[-\s]?out|space|improvements?)|white\s+box|warehouse|church|"
+    r"elderly|assisted\s+living|nursing\s+home|locker\s+rooms?|health\s+club|gym)\b",
+    re.IGNORECASE,
+)
+# Words that only count rooms or name a vent. "3 bed 2 bath" is not a bathroom job.
+_ROOM_COUNT = re.compile(
+    r"\b\d+(?:\.\d+)?\s*-?\s*bed(?:room)?s?\b(?:[^.;]{0,40}?\b\d+(?:\.\d+)?\s*-?\s*(?:full\s+)?bath(?:room)?s?\b)?"
+    r"|\bbed\s*/\s*bath\b"
+    r"|\b(?:bath(?:room)?|dryer)\s+(?:exhaust|vent|fan)s?\b",
+    re.IGNORECASE,
+)
+# Storeys and outside decking are not floor work ("second floor renovation").
+_NOT_FLOOR_WORK = re.compile(
+    r"\b(?:first|1st|second|secon|2nd|third|3rd|fourth|4th|fifth|5th|ground|upper|lower|"
+    r"top|main|each|every|all|guest\s+room)\s+floors?\b"
+    r"|\bfloors?\s+\d+(?:\s*-\s*\d+)?\b"
+    r"|\bnew\s+floor\s+must\b"
+    r"|\b(?:balcony|deck|porch|gallery|exterior)\b[^.;]{0,30}\bflooring\b"
+    r"|\bflooring\b[^.;]{0,20}\b(?:balcony|deck|porch|gallery)\b"
+    r"|\bpressure[-\s]treated\b[^.;]{0,40}\bflooring\b",
+    re.IGNORECASE,
+)
+_OUTDOOR = re.compile(r"\b(?:balcony|balconies|decks?|porch(?:es)?|galler(?:y|ies))\b", re.I)
+_INDOOR = re.compile(r"\b(?:interior|drywall|sheetrock|kitchens?)\b", re.I)
+# Big complexes keep their own maintenance crews. Not a lead.
+_UNITS = re.compile(r"\b(\d{2,4})\s*-?\s*(?:units?|apartments)\b", re.IGNORECASE)
+LARGE_COMPLEX_UNITS = 20
+# Plaster that is being torn out or patched is not a plaster finish.
+_PLASTER_OUT = re.compile(
+    r"\b(?:remov\w*|demo\w*|dispos\w*|patch\w*|repair\w*|tear\w*|strip\w*)\b"
+    r"(?:\W+\w+){0,4}?\W+plaster\b"
+    r"|\bplaster\s*(?:/|and|or|&)\s*(?:sheetrock|drywall|lath)\b"
+    r"|\b(?:sheetrock|drywall)\s*(?:/|and|or|&)\s*plaster\b",
+    re.IGNORECASE,
+)
+# Floors and countertops: overlay work Ryan does inside a renovation.
+_FLOORS = re.compile(
+    r"\bflooring\b|\bfloors?\s+(?:refinish\w*|renovation|replacement|resurfac\w*)"
+    r"|\brefinish\w*\b[^.;]{0,30}\bfloors?\b|\bcounter\s*tops?\b",
+    re.IGNORECASE,
+)
+# A trade permit (plumbing, electrical...) counts only when it is a remodel.
+_REMODEL = re.compile(
+    r"\b(?:remodel\w*|renovat\w*|conver(?:t|ts|ted|ting|sion)|updat\w*|redo\w*|gut(?:ted|ting)?)\b",
+    re.IGNORECASE,
+)
 _WET = re.compile(
     r"\b(?:showers?|bathrooms?|baths?|tubs?|wet\s*rooms?|plaster|microcement|"
     r"tadelakt|venetian|marmorino)\b",
@@ -221,6 +280,20 @@ def _scope(candidate: Dict[str, Any]) -> str:
     return _soften(" ".join(_clean(part) for part in parts if _clean(part)))
 
 
+def trade_scope(text: str) -> str:
+    """The scope with room counts, vents and plaster tear-out taken out.
+
+    What is left is what the trade words are matched against.
+    """
+    text = _ROOM_COUNT.sub(" ", text or "")
+    text = _NOT_FLOOR_WORK.sub(" ", text)
+    return _PLASTER_OUT.sub(" ", text)
+
+
+def large_complex(text: str) -> bool:
+    return any(int(found) >= LARGE_COMPLEX_UNITS for found in _UNITS.findall(text or ""))
+
+
 def _opportunity_type(scope: str, source_kind: str) -> str:
     low = scope.lower()
     if _TUB.search(scope) and _SHOWER.search(scope):
@@ -279,15 +352,25 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         return _drop(candidate, "No permit or case number.")
 
     scope = _scope(candidate)
+    work = trade_scope(scope)
     code = _clean(candidate.get("code")).upper()
     type_name = _clean(candidate.get("type_name"))
     reasons: List[str] = []
     score = 0
-    strong = bool(_WET.search(scope))
+    strong = bool(_WET.search(work))
+    floors = bool(_FLOORS.search(work))
+    if floors and _OUTDOOR.search(scope) and not _INDOOR.search(work):
+        floors = False  # balcony or deck boards, not interior floors
+    finish = bool(_PLASTER.search(work))
     hotel = bool(_HOTEL.search(scope))
     historic = bool(_HISTORIC.search(scope) or _clean(candidate.get("zoning")).upper().startswith("HU"))
     placed = any(place in scope.lower() for place in _PLACES)
-    exterior = bool(scope and _EXTERIOR.search(scope) and not strong)
+    exterior = bool(scope and _EXTERIOR.search(scope) and not (strong or floors))
+    # Street names ("Convention Center Blvd") must not decide the work type.
+    described = _soften(" ".join(
+        _clean(candidate.get(key)) for key in ("description", "type_name", "case_type", "land_use")
+    ))
+    structure = bool(described and _STRUCTURE.search(described) and not (strong or floors))
     no_interior = bool(_NO_INTERIOR.search(scope) and not strong)
 
     if _REJECT.search(scope):
@@ -296,6 +379,12 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         return _drop(candidate, "The permit says there is no interior work.")
     if exterior and not hotel:
         return _drop(candidate, "Exterior-only work. Outside the lane.")
+    if kind != "cpc" and structure:
+        return _drop(candidate, "Structure or outside work, not a surface job.")
+    if kind != "cpc" and _COMMERCIAL.search(described) and not finish:
+        return _drop(candidate, "Commercial space. Ryan passes on these.")
+    if kind != "cpc" and large_complex(described):
+        return _drop(candidate, "Large apartment complex with its own maintenance. Not a lead.")
 
     if kind == "cpc":
         residential = bool(_RESIDENTIAL.search(scope))
@@ -321,13 +410,18 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         )
         if new_building and not re.search(r"\b(?:remodel|renovation|alteration)\b", scope, re.I):
             return _drop(candidate, "New building, not a remodel of an existing interior.")
-        located = historic or placed
+        # Only the work itself qualifies a permit. A neighborhood, a contractor,
+        # or an interior demo ranks a permit; it never makes one a lead.
         if code in TRADE_CODES:
-            qualified = strong or hotel
+            said = trade_scope(_clean(candidate.get("description")))
+            qualified = (strong and bool(_REMODEL.search(said))) or finish
         else:
-            qualified = strong or hotel or interior_demo or (renovation and located)
+            qualified = strong or floors or finish
         if not qualified:
-            return _drop(candidate, "No bathroom, plaster, hotel, or historic-neighborhood renovation.")
+            return _drop(
+                candidate,
+                "No shower, bathroom remodel, plaster finish, floor, or countertop work named.",
+            )
         if code in TRADE_CODES:
             score += 8
             reasons.append("Trade permit that names a bathroom or shower.")
@@ -340,7 +434,7 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         else:
             score += 12
             reasons.append("Described interior wet work.")
-        if _TUB.search(scope) and _SHOWER.search(scope):
+        if _TUB.search(work) and _SHOWER.search(work):
             score += 28
             reasons.append("Tub-to-shower language.")
         elif strong and code not in TRADE_CODES:
@@ -348,16 +442,16 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
             reasons.append("Bathroom, shower, plaster, or wet-room language.")
         elif strong:
             score += 8
-            reasons.append("Bathroom or shower mentioned on a trade permit.")
-        if _PLASTER.search(scope):
+            reasons.append("Bathroom remodel on a trade permit.")
+        if floors and not strong:
+            score += 14
+            reasons.append("Floor or countertop work inside the renovation.")
+        if finish:
             score += 18
             reasons.append("Plaster or microcement language.")
-        if _WATERPROOF.search(scope) and strong:
+        if _WATERPROOF.search(work) and strong:
             score += 8
             reasons.append("Waterproofing or backer board with a wet-room scope.")
-        if hotel:
-            score += 16
-            reasons.append("Hospitality scope on the permit.")
         party = classify_party(
             candidate.get("contractor"), candidate.get("owner"), blank_is_owner=True,
         )
@@ -386,7 +480,7 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         reasons.append("Issued or filed in the last two weeks.")
 
     score = max(0, min(100, score))
-    opp_type = _opportunity_type(scope, kind)
+    opp_type = _opportunity_type(work if kind != "cpc" else scope, kind)
     keep = score >= MIN_SCORE
     if not keep:
         reasons.append("In lane, but below the daily high-fit cutoff.")
@@ -396,7 +490,7 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         reasons=reasons,
         party=party,
         opportunity_type=opp_type if opp_type in OPPORTUNITY_TYPES else "interior renovation",
-        service_fit=_service_fit(score, strong or bool(_PLASTER.search(scope)), hotel),
+        service_fit=_service_fit(score, strong or finish, hotel),
         out_of_lane=False,
         record_id=record_id,
         dedupe_key=f"nola-{kind}:{record_id.upper()}",
