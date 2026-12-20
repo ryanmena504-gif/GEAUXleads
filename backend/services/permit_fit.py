@@ -124,12 +124,14 @@ _FLOORS = re.compile(
     # A bathroom is never required: a kitchen redo or a feature wall is a surface to coat.
     r"|\bkitchens?\b[^.;]{0,20}\b(?:remodel\w*|renovat\w*|upgrade\w*|redo\w*)"
     r"|\b(?:remodel\w*|renovat\w*|upgrade\w*)\b[^.;]{0,30}\bkitchens?\b"
-    r"|\bback\s*splash(?:es)?\b|\bfireplace\s+surround\b|\baccent\s+walls?\b",
+    r"|\bback\s*splash(?:es)?\b|\bfireplace\s+surround\b|\baccent\s+walls?\b"
+    r"|\b(?:install\w*|replac\w*|new|tile|wood|laminate|vinyl|lvp)\s+(?:and\s+\w+\s+)?floors\b"
+    r"|(?:,|\band)\s*floors\s*(?:,|\band\b)|\bcounters\b",
     re.IGNORECASE,
 )
 # A trade permit (plumbing, electrical...) counts only when it is a remodel.
 _REMODEL = re.compile(
-    r"\b(?:remodel\w*|renovat\w*|conver(?:t|ts|ted|ting|sion)|updat\w*|redo\w*|gut(?:ted|ting)?)\b",
+    r"\b(?:remodel\w*|renovat\w*|conver(?:t|ts|ted|ting|sion)|updat\w*|redo\w*|gut(?:ted|ting)?|additions?)\b",
     re.IGNORECASE,
 )
 _WET = re.compile(
@@ -418,7 +420,7 @@ def score_candidate(candidate: Dict[str, Any], *, today: Optional[date] = None) 
         # or an interior demo ranks a permit; it never makes one a lead.
         if code in TRADE_CODES:
             said = trade_scope(_clean(candidate.get("description")))
-            qualified = (strong and bool(_REMODEL.search(said))) or finish
+            qualified = (strong and bool(_REMODEL.search(said))) or bool(_SHOWER.search(said)) or finish
         else:
             qualified = strong or floors or finish
         if not qualified:
