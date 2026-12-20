@@ -3043,6 +3043,10 @@ async def send_email_now(opp_id: str, request: Request):
     body = ensure_canspam(soften_draft_claims(body))
     if not to_email or not is_valid_email(to_email):
         raise HTTPException(status_code=400, detail="No email address on this record")
+    from services.outreach_policy import trade_block_message
+    off_trade = trade_block_message(opp, body)
+    if off_trade:
+        raise HTTPException(status_code=409, detail=off_trade)
 
     attempt = _coerce_attempt(opp.get("outreach_attempt"))
     if attempt >= 4:

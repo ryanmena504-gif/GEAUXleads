@@ -209,6 +209,39 @@ def looks_like_business(value: Any) -> bool:
     return bool(text and _BUSINESS.search(text))
 
 
+def person_first_name(value: Any) -> str:
+    """A first name to greet someone by, or "" when there isn't a safe one.
+
+    "Maumus Gunn LLC" is a company, so it gets no first name: "Hey Maumus"
+    reads like a robot to a builder. Parenthetical notes are dropped first.
+    """
+    text = _clean(value)
+    text = re.sub(r"\(.*?\)", " ", text)
+    text = re.split(r"\s+[/\u2014\u2013-]\s+|\s*/\s*", text)[0].strip()
+    if not text or looks_like_business(text):
+        return ""
+    first = text.split(" ")[0].strip(",.")
+    if first.isalpha() and 1 < len(first) <= 20:
+        return first.capitalize()
+    return ""
+
+
+def scope_verdict(description: Any) -> Optional[str]:
+    """Why a permit description is not one of Ryan's jobs, or None when it is.
+
+    The same lead rules the permit scorer uses (Dec 20, 2026), applied to a
+    lead that is already in Airtable. Used by the outreach gate so no bot can
+    email a new build, a deck or a structural job just because it was promoted.
+    """
+    text = _clean(description)
+    if not text:
+        return None
+    fit = score_candidate({"record_id": "send-check", "description": text})
+    if fit.out_of_lane:
+        return fit.reasons[0] if fit.reasons else "Not one of Ryan's jobs."
+    return None
+
+
 def _same_name(left: str, right: str) -> bool:
     def norm(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()

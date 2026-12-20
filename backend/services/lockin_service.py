@@ -64,10 +64,11 @@ def short_label(slot: datetime) -> str:
 
 
 def first_name(lead: Dict[str, Any]) -> str:
+    from services.permit_fit import person_first_name
     for key in ("contact_name", "decision_maker"):
-        name = str(lead.get(key) or "").strip().split(" ")[0]
-        if name and name.isalpha() and len(name) <= 20:
-            return name.capitalize()
+        name = person_first_name(lead.get(key))
+        if name:
+            return name
     return ""
 
 
