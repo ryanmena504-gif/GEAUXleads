@@ -88,6 +88,8 @@ LEADS = [
     ("RNVN", "Install Venetian plaster in the living room and entry hall."),
     ("PLMB", "Plumbing - Remodel master bath. Add first floor laundry room."),
     ("ELEC", "Electrical for bathroom remodel"),
+    ("RENO", "Interior renovations limited to remodeling an existing kitchen and relocation of washer/dryer."),
+    ("RENO", "Renovation of a single family residence. Scope includes kitchen upgrades and new backsplash."),
 ]
 
 
