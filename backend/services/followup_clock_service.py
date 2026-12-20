@@ -274,9 +274,10 @@ def display_name(lead: Dict[str, Any]) -> str:
 
 
 def first_name(lead: Dict[str, Any]) -> str:
-    name = display_name(lead).split(" ")[0]
-    if name and name.isalpha() and len(name) <= 20 and name.lower() not in {"this", "a"}:
-        return name.capitalize()
+    from services.permit_fit import person_first_name
+    name = person_first_name(display_name(lead))
+    if name and name.lower() not in {"this", "a"}:
+        return name
     return ""
 
 

@@ -105,6 +105,9 @@ LEADS_FIELD_MAP: Dict[str, str] = {
     "Missing information": "missing_information",
     "Permit number": "permit_number",
     "Permit description": "permit_description",
+    # Read by the outreach gate: a pass or a teammate's not-my-trade flag blocks sends.
+    "Rejection reason": "rejection_reason",
+    "Notes": "notes",
     "Owner": "owner",
     "Applicant": "applicant",
     "Contractor": "contractor",

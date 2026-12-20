@@ -27,6 +27,9 @@ import os
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+import re
+
+from services.permit_fit import looks_like_business, scope_verdict
 from services.field_norm import (
     as_list,
     clean_text,
@@ -65,6 +68,10 @@ FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
     "ai_missing_information": ("missing_information",),
     "sent_at": ("message_sent_date", "date_contacted"),
     "sent_flag": ("outreach_sent", "flag_outreach_sent"),
+    "permit_description": ("permit_description",),
+    "rejection_reason": ("rejection_reason", "outcome"),
+    "hunt_status": ("hunt_status",),
+    "notes": ("notes",),
 }
 
 # Ordered worst -> best. Airtable's `contact confidence` select uses these
@@ -117,6 +124,34 @@ def _has_surface_to_coat(category: Optional[str]) -> bool:
     if any(tok in text for tok in _SURFACE_TOKENS):
         return True
     return not any(tok in text for tok in _NON_SURFACE_TOKENS)
+
+
+# ---- Not Ryan's trade ------------------------------------------------------
+# A teammate (a bot or Ryan) that writes one of these into Notes has said the
+# lead is not his work. The flag binds: nothing may be sent until it is cleared.
+_NOT_TRADE_NOTE_TOKENS: Tuple[str, ...] = (
+    "not my trade", "not your trade", "not ryan's trade", "not ryans trade",
+    "wrong trade", "non-microcement", "non microcement", "flag for chief",
+    "flag for ryan", "flag for chief/ryan",
+)
+_REJECTED_HUNT = ("rejected", "disqualified", "passed")
+_GREETING = re.compile(r"^\s*(?:hi|hey|hello|dear)\s+([A-Za-z][A-Za-z'\-]*)\b", re.IGNORECASE)
+
+
+def _greets_company(message: Optional[str], person: Optional[str], org: Optional[str]) -> Optional[str]:
+    """The company word a message greets as if it were a first name, if any."""
+    found = _GREETING.match(message or "")
+    if not found:
+        return None
+    word = found.group(1).lower()
+    if word in ("there", "team", "all", "folks", "friend"):
+        return None
+    for name in (person, org):
+        text = clean_text(name) or ""
+        text = re.sub(r"\(.*?\)", " ", text).strip()
+        if text and looks_like_business(text) and text.split()[0].strip(",.").lower() == word:
+            return found.group(1)
+    return None
 
 
 def _env_float(name: str, default: float) -> float:
@@ -442,6 +477,45 @@ def evaluate(
             check("surface_to_coat", "Surface to coat (not enforced)",
                   _has_surface_to_coat(category), category)
 
+    # ---- 4c. lead rules on the permit itself ----
+    # The category can say "Bathroom" on a "3 bed 2 bath" new build. The
+    # permit description is what the work actually is, so the Dec 20 lead
+    # rules run on it here, at the gate every send passes.
+    described = clean_text(_raw(record, "permit_description"))
+    verdict = scope_verdict(described) if described else None
+    if not check("fits_lead_rules", "Permit names Ryan's kind of work",
+                 verdict is None, verdict or ("no permit on record" if not described else None)):
+        findings.append(Finding(
+            code="not_my_trade",
+            severity=BLOCKER,
+            field="Permit description",
+            message=f"Not one of Ryan's jobs: {verdict}",
+            remediation="Pass this lead (reason: Not my trade). Do not email it.",
+        ))
+
+    # ---- 4d. already passed, or flagged by a teammate ----
+    rejection = clean_text(_raw(record, "rejection_reason"))
+    hunt = (clean_text(_raw(record, "hunt_status")) or "").lower()
+    passed = bool(rejection) or any(word in hunt for word in _REJECTED_HUNT)
+    if not check("not_passed", "Not passed or rejected", not passed, rejection or hunt or None):
+        findings.append(Finding(
+            code="lead_passed",
+            severity=BLOCKER,
+            field="Rejection reason / Hunt status",
+            message=("This lead was passed" + (f" ({rejection})" if rejection else "") + "."),
+            remediation="Leave it alone, or clear the pass in Airtable if it was a mistake.",
+        ))
+    notes_low = (clean_text(_raw(record, "notes")) or "").lower()
+    flagged = next((tok for tok in _NOT_TRADE_NOTE_TOKENS if tok in notes_low), None)
+    if not check("no_trade_flag", "No not-my-trade flag in Notes", flagged is None, flagged):
+        findings.append(Finding(
+            code="flagged_not_my_trade",
+            severity=BLOCKER,
+            field="Notes",
+            message=f"A teammate flagged this lead in Notes (\u201c{flagged}\u201d). Flags are binding.",
+            remediation="Ryan reviews the flag. Remove the flag line from Notes only if he says to send.",
+        ))
+
     # ---- 5. score threshold ----
     score, score_source = readiness_score(record)
     if not check("score_threshold",
@@ -557,6 +631,15 @@ def evaluate(
         ))
 
     message = clean_text(_raw(record, "message"))
+    company_word = _greets_company(message, person, org)
+    if not check("greeting_is_a_person", "Greeting uses a person's name", company_word is None, company_word):
+        findings.append(Finding(
+            code="greeting_uses_company_name",
+            severity=BLOCKER,
+            field="First message",
+            message=f"The message greets \u201c{company_word}\u201d, which is part of a company name, as a first name.",
+            remediation="Use the contact's real first name, or \u201cHi there\u201d.",
+        ))
     if not message:
         findings.append(Finding(
             code="no_draft_message",
@@ -667,6 +750,26 @@ def do_not_contact_message(record: Dict[str, Any]) -> Optional[str]:
     result = evaluate(record, duplicate_of=record.get("duplicate_of"))
     if any(f.code == "marked_do_not_contact" for f in result.blockers):
         return "This lead is marked Do Not Contact. Nothing was sent."
+    return None
+
+
+_TRADE_BLOCK_CODES = ("not_my_trade", "lead_passed", "flagged_not_my_trade", "greeting_uses_company_name")
+
+
+def trade_block_message(record: Dict[str, Any], body: Optional[str] = None) -> Optional[str]:
+    """Why a send must refuse because the lead is not Ryan's work, or None.
+
+    Runs the Dec 20 lead rules on the permit, honors a pass or a teammate's
+    not-my-trade flag, and checks the greeting of the exact text being sent.
+    Score and contact-confidence blockers stay out of it, as with Do Not Contact.
+    """
+    probe = dict(record)
+    if body:
+        probe["first_message"] = body
+    result = evaluate(probe, duplicate_of=record.get("duplicate_of"))
+    for finding in result.blockers:
+        if finding.code in _TRADE_BLOCK_CODES:
+            return f"{finding.message} Nothing was sent."
     return None
 
 

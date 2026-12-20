@@ -39,6 +39,7 @@ Rules:
 - Listing agents: never mention price cuts, days on market, relisting, or the seller's situation, and never ask the seller to remodel. Offer to quote fast if a buyer wants the bath redone, so it doesn't stall the deal. Base: "Hi {first}, Ryan with The Shirtless Handyman. I do seamless microcement baths and Venetian plaster around New Orleans. If a buyer on {street}, or any listing, wants the bath redone, I can quote it fast so it doesn't stall the deal. Happy to send photos."
 - Follow-ups must give the reader something to answer: recent work, photos, or an offer to drop off a sample board. Never "just circling back."
 - Only greet by first name when it's the lead's actual contact name. If unsure, use "Hi there".
+- Never greet a company as if it were a person. "Maumus Gunn LLC" gets "Hi there", never "Hey Maumus".
 """
 
 
