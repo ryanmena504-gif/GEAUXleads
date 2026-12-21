@@ -3134,6 +3134,17 @@ async def twilio_missed_call(request: Request, background: BackgroundTasks):
     return Response(content=mcs.twiml_response(), media_type="application/xml")
 
 
+def _log_secretary_outcome(step: str, outcome: Any) -> None:
+    """One log line per finished call step, so a missing caller text shows why
+    (deferred, non-lead, cooldown...) whichever webhook finished the call."""
+    if not isinstance(outcome, dict):
+        return
+    logger.info(
+        "Secretary %s: outcome=%s caller_sms=%s lead=%s",
+        step, outcome.get("outcome"), outcome.get("caller_sms"), bool(outcome.get("lead_id")),
+    )
+
+
 def _secretary_authorized(request: Request, params: Dict[str, str]) -> bool:
     from services.missed_call_service import public_webhook_url, signature_valid
     url = public_webhook_url(
@@ -3176,10 +3187,11 @@ async def twilio_secretary_turn(request: Request, background: BackgroundTasks):
 
         async def _finish():
             try:
-                await secretary.finalize(
+                outcome = await secretary.finalize(
                     session, params, reason,
                     load_leads=load_leads, research=research, svc=svc,
                 )
+                _log_secretary_outcome("turn", outcome)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Secretary finish failed: %s", type(exc).__name__)
 
@@ -3203,10 +3215,11 @@ async def twilio_secretary_recording(request: Request, background: BackgroundTas
 
     async def _finish():
         try:
-            await secretary.finalize(
+            outcome = await secretary.finalize(
                 session, params, "voicemail",
                 load_leads=load_leads, research=research, svc=svc,
             )
+            _log_secretary_outcome("recording", outcome)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Secretary recording finish failed: %s", type(exc).__name__)
 
@@ -3259,10 +3272,7 @@ async def twilio_secretary_status(request: Request, background: BackgroundTasks)
             outcome = await secretary.handle_status(
                 params, load_leads=load_leads, research=research, svc=svc,
             )
-            logger.info(
-                "Secretary status: outcome=%s caller_sms=%s lead=%s",
-                outcome.get("outcome"), outcome.get("caller_sms"), bool(outcome.get("lead_id")),
-            )
+            _log_secretary_outcome("status", outcome)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Secretary status failed: %s", type(exc).__name__)
 
