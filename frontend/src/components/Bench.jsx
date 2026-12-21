@@ -76,6 +76,17 @@ const GROUPS = [
     }),
   },
   {
+    key: "finish-partners",
+    label: "Finish-sub partners",
+    to: "/discovery/trade-partners",
+    load: () => api.discoveryTradePartners("all"),
+    pick: (r) => ({
+      id: r.id,
+      name: r.name,
+      why: firstLine(r.outreach_angle) || firstLine(r.why_target) || r.partner_type,
+    }),
+  },
+  {
     key: "partners",
     label: "Trade partners",
     to: "/relationships",

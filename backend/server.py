@@ -1737,6 +1737,24 @@ async def discovery_landlords(status: str = "not_contacted", ids: Optional[str] 
     }
 
 
+@api_router.get("/discovery/trade-partners")
+async def discovery_trade_partners(status: str = "all"):
+    """List B2B trade partners (remodelers, designers, architects, showrooms).
+
+    Read-only. Contact details come back only for records Ryan set to
+    "Ready to pitch"; nothing here sends or schedules anything."""
+    from services.discovery_service import list_trade_partners, trade_partner_status_counts
+
+    items = await _bg(list_trade_partners, status=status)
+    counts = await _bg(trade_partner_status_counts)
+    return {
+        "items": items,
+        "count": len(items),
+        "status_filter": status,
+        "status_counts": counts,
+    }
+
+
 @api_router.get("/discovery/investors")
 async def discovery_investors(status: str = "all"):
     """List real estate investors / LLC entities."""
@@ -2173,13 +2191,14 @@ async def export_opportunities_csv(
 async def export_discovery_csv(feed: str):
     from services.discovery_service import (
         list_property_managers, list_real_estate_agents,
-        list_landlords, list_investors,
+        list_landlords, list_investors, list_trade_partners,
     )
     mapping = {
         "property-managers": ("property_managers", list_property_managers),
         "real-estate-agents": ("re_agents", list_real_estate_agents),
         "landlords": ("landlords", list_landlords),
         "investors": ("investors", list_investors),
+        "trade-partners": ("trade_partners", list_trade_partners),
     }
     if feed not in mapping:
         raise HTTPException(status_code=404, detail="unknown feed")

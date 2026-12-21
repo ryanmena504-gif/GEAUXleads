@@ -265,4 +265,10 @@ export const api = {
   // multi-property portfolios. GEAUXleads is a read-only viewer.
   discoveryInvestors: (status = "all") =>
     client.get("/discovery/investors", { params: { status } }).then((r) => r.data),
+
+  // Trade Partner Finder — remodelers, designers, architects and showrooms
+  // that hire finish subs. Read-only; contact details arrive only after
+  // Ryan sets "Ready to pitch".
+  discoveryTradePartners: (status = "all") =>
+    client.get("/discovery/trade-partners", { params: { status } }).then((r) => r.data),
 };

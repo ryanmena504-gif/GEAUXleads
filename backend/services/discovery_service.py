@@ -723,3 +723,117 @@ def investor_status_counts() -> Dict[str, int]:
         if _is_outreach_ready(r.get("outreach_gate")):
             ready += 1
     return {"all": total, "ready": ready, "locked": total - ready}
+
+
+# ---------------------------------------------------------------------------
+# Trade Partner Finder
+# ---------------------------------------------------------------------------
+# B2B trade partners who hire or refer finish subs: remodelers / GCs,
+# interior designers, architects, tile/stone and kitchen/bath showrooms.
+# Kept apart from homeowner Leads. The lead Claude creates the records;
+# GEAUXleads only reads them.
+#
+# Outreach rule (Ryan, Dec 2026): no bot or automation may contact anyone
+# in this table. Every record starts at "Locked - needs Ryan's yes". This
+# page shows Email / Call only after Ryan himself sets "Ready to pitch",
+# and even then it only opens a draft in his own mail or phone app.
+# LinkedIn links are search links for Ryan to open; nothing is scraped.
+# ---------------------------------------------------------------------------
+TRADE_PARTNERS_TABLE = "Trade Partner Finder"
+
+# Narrower than _UNLOCKED_GATE_VALUES on purpose: only the one value Ryan
+# sets by hand opens this table. A bot writing "approved" or "cleared"
+# into the gate does not unlock anything here.
+_TRADE_PARTNER_READY_VALUES = frozenset({"ready to pitch"})
+
+_trade_partner_reader: Optional[DiscoveryReader] = None
+
+
+def get_trade_partner_reader() -> Optional[DiscoveryReader]:
+    global _trade_partner_reader
+    if _trade_partner_reader is not None:
+        return _trade_partner_reader
+    api_key = os.environ.get("AIRTABLE_API_KEY")
+    base_id = os.environ.get("AIRTABLE_BASE_ID")
+    enabled = os.environ.get("AIRTABLE_ENABLED", "").lower() == "true"
+    if not (enabled and api_key and base_id):
+        return None
+    _trade_partner_reader = DiscoveryReader(api_key, base_id, TRADE_PARTNERS_TABLE)
+    return _trade_partner_reader
+
+
+def trade_partner_ready(gate: Any) -> bool:
+    """True only when Ryan has set the gate to "Ready to pitch"."""
+    return str(gate or "").strip().lower() in _TRADE_PARTNER_READY_VALUES
+
+
+def _fit_number(value: Any) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def trade_partner_dto(r: Dict[str, Any]) -> Dict[str, Any]:
+    gate = r.get("outreach_gate")
+    ready = trade_partner_ready(gate)
+    status = r.get("outreach_status")
+    return {
+        "id": r.get("id"),
+        "name": _pick_first(r, ["business", "name"]),
+        "partner_type": r.get("partner_type"),
+        "fit": _fit_number(r.get("fit")),
+        "area": r.get("area"),
+        "why_target": r.get("why_they_fit"),
+        "decision_maker": r.get("decision_maker"),
+        "role": r.get("role"),
+        # Contact details are only handed to the page once the gate is open,
+        # so a locked record can't grow an Email or Call button by accident.
+        "email": r.get("public_business_email") if ready else None,
+        "phone": r.get("public_business_phone") if ready else None,
+        "has_email": bool(r.get("public_business_email")),
+        "has_phone": bool(r.get("public_business_phone")),
+        "website": r.get("website"),
+        "linkedin_url": r.get("linkedin_link"),
+        "source_url": r.get("source_url"),
+        "outreach_angle": r.get("outreach_angle"),
+        "notes": r.get("notes"),
+        "outreach_gate": gate or "Locked - needs Ryan's yes",
+        "outreach_ready": ready,
+        "outreach_status": status or "Not contacted",
+        "created_time": r.get("created_time"),
+        "days_on_table": days_on_table(r.get("created_time")),
+    }
+
+
+def list_trade_partners(status: str = "all") -> List[Dict[str, Any]]:
+    """Return trade partners, best fit first.
+
+    status:
+      • "all" (default) — every partner
+      • "ready" — Ryan set "Ready to pitch"
+      • "locked" — still waiting on Ryan
+    """
+    reader = get_trade_partner_reader()
+    if reader is None:
+        return []
+    items = [trade_partner_dto(r) for r in reader.all()]
+    if status == "ready":
+        items = [i for i in items if i["outreach_ready"]]
+    elif status == "locked":
+        items = [i for i in items if not i["outreach_ready"]]
+    items.sort(key=lambda i: (-i["fit"], (i["name"] or "").lower()))
+    return items
+
+
+def trade_partner_status_counts() -> Dict[str, int]:
+    reader = get_trade_partner_reader()
+    if reader is None:
+        return {}
+    total = 0
+    ready = 0
+    for r in reader.all():
+        total += 1
+        if trade_partner_ready(r.get("outreach_gate")):
+            ready += 1
+    return {"all": total, "ready": ready, "locked": total - ready}
