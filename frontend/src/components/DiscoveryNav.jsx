@@ -1,7 +1,7 @@
 import React from "react";
 import { NavLink } from "react-router-dom";
 import clsx from "clsx";
-import { Building2, Users, Mail } from "lucide-react";
+import { Building2, Users, Mail, Handshake } from "lucide-react";
 
 /**
  * DiscoveryNav — top-level tabs on every Discovery page. Keeps the sidebar
@@ -27,6 +27,12 @@ const FEEDS = [
     label: "Landlords",
     icon: Mail,
     testId: "discovery-nav-landlords",
+  },
+  {
+    to: "/discovery/trade-partners",
+    label: "Trade Partners",
+    icon: Handshake,
+    testId: "discovery-nav-trade-partners",
   },
 ];
 

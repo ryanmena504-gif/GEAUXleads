@@ -38,6 +38,13 @@ FEED_WHITELIST: Dict[str, List[str]] = {
         "id", "name", "focus", "website", "email", "phone",
         "created_time", "days_on_table",
     ],
+    # Email and phone are only filled once Ryan sets "Ready to pitch".
+    "trade_partners": [
+        "id", "name", "partner_type", "fit", "area", "decision_maker", "role",
+        "email", "phone", "website", "linkedin_url", "source_url",
+        "why_target", "outreach_angle", "outreach_gate", "outreach_status",
+        "created_time", "days_on_table",
+    ],
 }
 
 _INJECT = ("=", "+", "-", "@", "|", "\t", "\r")

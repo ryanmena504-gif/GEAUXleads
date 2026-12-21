@@ -15,6 +15,7 @@ import {
   Search,
   DoorOpen,
   FileText,
+  Handshake,
 } from "lucide-react";
 import {
   Sheet,
@@ -55,6 +56,7 @@ const moreSections = [
       },
       { to: "/discovery/landlords", label: "Landlords", icon: Mail },
       { to: "/discovery/investors", label: "Investors", icon: TrendingUp },
+      { to: "/discovery/trade-partners", label: "Trade Partners", icon: Handshake },
     ],
   },
   {

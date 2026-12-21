@@ -59,6 +59,7 @@ Main tables (read `GET /api/schema` or the base for full field lists):
 | Opportunity Registry | Canonical cross-lane opportunities; projects into Leads |
 | Decision Desk | Small daily review queue across lanes |
 | Partner Intelligence | Designers, remodelers, builders, etc. (evidence-led) |
+| Trade Partner Finder | B2B partners who hire finish subs, with decision maker + LinkedIn search link. Read-only in the app; locked until Ryan sets "Ready to pitch". No bot or automation may contact these records |
 | Investor Intelligence | LLC/investor owners renovating properties |
 | Landlords | Portfolio property owners (e.g. commercial STR license holders) |
 | Real Estate Agent Outreach | Pre-listing refresh targets |
@@ -162,6 +163,7 @@ frontend/
 | `/relationships` | Relationships.jsx | Partner intelligence cards |
 | `/intelligence` | Intelligence.jsx | Projects to watch |
 | `/discovery/*` | Discovery*.jsx | Permit/landlord/property-manager discovery (not in sidebar) |
+| `/discovery/trade-partners` | DiscoveryTradePartners.jsx | Trade Partner Finder list; Email/Call show only after Ryan sets "Ready to pitch" |
 | `/pass-reasons` | PassReasons.jsx | Card-by-card tagger for disqualified leads with no Rejection reason (linked from Home when there's a backlog) |
 | `/debug` | DebugPanel.jsx | Diagnostics (not in sidebar) |
 | `/settings` | Settings.jsx | Data sources, message playbooks, config |

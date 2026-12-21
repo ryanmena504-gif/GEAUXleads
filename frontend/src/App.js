@@ -20,6 +20,7 @@ const DebugPanel = lazy(() => import("@/pages/DebugPanel"));
 const DiscoveryPropertyManagers = lazy(() => import("@/pages/DiscoveryPropertyManagers"));
 const DiscoveryRealEstateAgents = lazy(() => import("@/pages/DiscoveryRealEstateAgents"));
 const DiscoveryLandlords = lazy(() => import("@/pages/DiscoveryLandlords"));
+const DiscoveryTradePartners = lazy(() => import("@/pages/DiscoveryTradePartners"));
 const LandlordLetterPrint = lazy(() => import("@/pages/LandlordLetterPrint"));
 const PassReasons = lazy(() => import("@/pages/PassReasons"));
 const WarmupScoreboard = lazy(() => import("@/pages/WarmupScoreboard"));
@@ -55,6 +56,7 @@ function App() {
             <Route path="/discovery/property-managers" element={<DiscoveryPropertyManagers />} />
             <Route path="/discovery/real-estate-agents" element={<DiscoveryRealEstateAgents />} />
             <Route path="/discovery/landlords" element={<DiscoveryLandlords />} />
+            <Route path="/discovery/trade-partners" element={<DiscoveryTradePartners />} />
             <Route path="/discovery/landlords/print" element={<LandlordLetterPrint />} />
             <Route path="/pass-reasons" element={<PassReasons />} />
             <Route path="/door-hangers" element={<DoorHangerRoute />} />
