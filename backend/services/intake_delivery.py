@@ -56,7 +56,7 @@ def _refuse(message="This contact is opted out or suppressed."):
     return contact.ContactRefused("opted_out", message)
 
 
-def assert_delivery_allowed(record, *, now=None, caller_block=None, email_only=False):
+def assert_delivery_allowed(record, *, now=None, caller_block=None, email_only=False, any_hour=False):
     phone = contact.lead_e164(record)
     email = normalize_email(resolved_email(record) or record.get("email") or "")
     if contact.opt_out_message(record) or do_not_contact_message(record):
@@ -71,7 +71,7 @@ def assert_delivery_allowed(record, *, now=None, caller_block=None, email_only=F
         if not contact.within_window(contact.local_now(record, now), contact.TEXT_OPEN, contact.TEXT_CLOSE):
             raise contact.ContactRefused("outside_texting_window", "Try again during contact hours.")
     else:
-        contact.assert_text_allowed(record, now)
+        contact.assert_text_allowed(record, now, any_hour=any_hour)
     try:
         if suppressed(phone, email):
             raise _refuse()
@@ -127,22 +127,15 @@ def missed_call_body(body, digits, lead_id, name, record, now):
 
     phone = "+1" + digits
     contact_record = {**(record or {}), "phone": phone, "contact_phone": phone}
-    deferred = False
-    try:
-        assert_delivery_allowed(contact_record, now=now)
-    except contact.ContactRefused as exc:
-        if exc.code != "outside_texting_window":
-            raise
-        deferred = True
+    # The caller just phoned the shop and the greeting promised a text in seconds,
+    # so this reply goes out at any hour. Opt-outs and suppression still stop it.
+    assert_delivery_allowed(contact_record, now=now, any_hour=True)
     store.app_url()
     lead = store.issue_lead(
         identity=f"airtable:{lead_id}" if lead_id else f"missed:{phone}",
         airtable_id=lead_id or "", source="missed_call",
         name=(record or {}).get("decision_maker") or name or "", phone=phone,
     )
-    if deferred:
-        queue_invite(lead)
-        raise contact.ContactRefused("deferred", "Intake link queued for texting hours.")
     line = f"\nBook a free walkthrough: {store.start_url(lead['token'])}"
     existing = body.replace(contact.STOP_LINE + ".", "").strip()
     text = plain_text(existing, max(1, 320 - len(line) - len(contact.STOP_LINE) - 2))

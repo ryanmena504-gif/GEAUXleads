@@ -228,3 +228,31 @@ def test_access_log_redacts_the_intake_capability():
     assert routes.RedactIntakeToken().filter(entry)
     assert TOKEN not in entry.getMessage()
     assert "/api/intake/public/[redacted]/calendar.ics" in entry.getMessage()
+
+
+def test_missed_call_text_goes_out_sunday_night(monkeypatch):
+    monkeypatch.setenv("PUBLIC_APP_URL", "https://site.example")
+    monkeypatch.setattr(delivery, "opted_out", lambda _d: False)
+    monkeypatch.setattr(delivery, "suppressed", lambda _p, _e: False)
+    monkeypatch.setattr(store, "issue_lead", lambda **_kwargs: {"token": TOKEN})
+    queued = []
+    monkeypatch.setattr(delivery, "queue_invite", lambda lead: queued.append(lead))
+    # Sunday Dec 20 2026, 9:48 PM Central
+    body = delivery.missed_call_body("Sorry I missed you. Reply STOP to opt out.", PHONE[-10:], None, "", {},
+                                    at("2026-12-21T03:48Z"))
+    assert body.startswith("Sorry I missed you.")
+    assert f"https://site.example/start/{TOKEN}" in body
+    assert queued == []
+
+
+def test_missed_call_text_still_stops_for_opt_out_at_night(monkeypatch):
+    monkeypatch.setattr(delivery, "opted_out", lambda _d: True)
+    monkeypatch.setattr(delivery, "suppressed", lambda _p, _e: False)
+    with pytest.raises(contact.ContactRefused):
+        delivery.missed_call_body("Sorry I missed you.", PHONE[-10:], None, "", {}, at("2026-12-21T03:48Z"))
+
+
+def test_outreach_text_still_waits_for_texting_hours():
+    with pytest.raises(contact.ContactRefused) as blocked:
+        contact.assert_text_allowed({"phone": PHONE}, at("2026-12-21T03:48Z"))
+    assert blocked.value.code == "outside_texting_window"

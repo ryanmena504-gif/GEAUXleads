@@ -351,7 +351,11 @@ def assert_call_allowed(record: Dict[str, Any], mode: str, now: Optional[datetim
         )
 
 
-def assert_text_allowed(record: Dict[str, Any], now: Optional[datetime] = None) -> None:
+def assert_text_allowed(
+    record: Dict[str, Any], now: Optional[datetime] = None, *, any_hour: bool = False,
+) -> None:
+    """any_hour skips the Mon-Sat 9-8 window. Only for a reply to someone who just
+    called the shop (the missed-call text), never for outreach."""
     if not lead_e164(record):
         raise ContactRefused("no_phone", "This lead has no usable phone number.")
     refused = opt_out_message(record)
@@ -362,6 +366,8 @@ def assert_text_allowed(record: Dict[str, Any], now: Optional[datetime] = None) 
             "needs_consent",
             "Texts aren't allowed on a permit or public-record lead without a consent flag.",
         )
+    if any_hour:
+        return
     zone = lead_zone(record)
     local = local_now(record, now)
     if not within_window(local, TEXT_OPEN, TEXT_CLOSE):
