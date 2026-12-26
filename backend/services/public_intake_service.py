@@ -308,6 +308,17 @@ def select_candidates(
     return ranked[:cap]
 
 
+def signal_unjudged(promotion_status: Any) -> bool:
+    """True for a Raw Signals row nobody has looked at yet.
+
+    A Make scenario copies the newest city permits into Raw Signals before this
+    intake runs. Those copies wait for an AI review. While that review is down
+    they stay "Raw" forever, so counting them as already seen hid the permit
+    from this scorer too. Only a judged, promoted, or passed signal is known.
+    """
+    return str(promotion_status or "").strip().lower() in {"", "raw"}
+
+
 class IntakeStore(Protocol):
     def known_keys(self) -> List[str]:
         ...
@@ -372,8 +383,12 @@ class AirtableIntakeStore:
                 value = fields.get(name)
                 if value:
                     keys.append(str(value))
-        for record in self._raw.all(fields=["Source Record ID", "Dedupe Key", "Signal ID"]):
+        for record in self._raw.all(
+            fields=["Source Record ID", "Dedupe Key", "Signal ID", "Promotion Status"]
+        ):
             fields = record.get("fields") or {}
+            if signal_unjudged(fields.get("Promotion Status")):
+                continue
             for name in ("Source Record ID", "Dedupe Key", "Signal ID"):
                 value = fields.get(name)
                 if value:

@@ -357,3 +357,62 @@ def test_owner_builder_mission_is_a_visit_and_city_planning_cannot_be_texted():
     with_phone = dict(planning, contact_phone="504-231-8890")
     assert phone_text_block_reason(with_phone) == "public-record-no-consent"
     assert guard_phone_text_mission("Send Text", with_phone) == "Research First"
+
+
+class _Table:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def all(self, fields=None):
+        return [
+            {"fields": {k: v for k, v in row.items() if not fields or k in fields}}
+            for row in self.rows
+        ]
+
+
+def _airtable_store(leads, raw):
+    from services.public_intake_service import AirtableIntakeStore
+
+    store = AirtableIntakeStore.__new__(AirtableIntakeStore)
+    store._leads = _Table(leads)
+    store._raw = _Table(raw)
+    return store
+
+
+def _raw_row(status):
+    row = {
+        "Source Record ID": "26-28298-RENO",
+        "Dedupe Key": "nola_blds_permits|26-28298-RENO",
+        "Signal ID": "nola_blds_permits|26-28298-RENO",
+    }
+    if status is not None:
+        row["Promotion Status"] = status
+    return row
+
+
+def test_an_unjudged_raw_copy_does_not_hide_a_permit():
+    """Dec 24, 2026: Make copied a permit at 11:16 UTC and the 13:02 intake skipped it."""
+    for status in (None, "", "Raw"):
+        known = _airtable_store([], [_raw_row(status)]).known_keys()
+        picked = select_candidates([normalize_permit(VALLETTE)], known, today=TODAY, lookback=21, cap=12)
+        assert [item["fit"].record_id for item in picked] == ["26-28298-RENO"], status
+
+
+def test_a_judged_or_passed_signal_still_blocks_a_repeat():
+    for status in (
+        "AI Decided",
+        "Promoted to Leads",
+        "Passed by Ryan: Wrong trade",
+        "Disqualified: weak permit/admin signal",
+    ):
+        known = _airtable_store([], [_raw_row(status)]).known_keys()
+        assert select_candidates(
+            [normalize_permit(VALLETTE)], known, today=TODAY, lookback=21, cap=12
+        ) == [], status
+
+
+def test_a_permit_already_on_the_leads_list_is_never_added_twice():
+    known = _airtable_store([{"Permit number": "26-28298-RENO"}], [_raw_row("Raw")]).known_keys()
+    assert select_candidates(
+        [normalize_permit(VALLETTE)], known, today=TODAY, lookback=21, cap=12
+    ) == []
